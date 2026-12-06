@@ -14,7 +14,6 @@ from streamlit.runtime.scriptrunner import add_script_run_ctx, get_script_run_ct
 import yaml
 
 from ai_job_hunter.collectors.manual import build_manual_job
-from ai_job_hunter.collectors.url_importer import fetch_job_from_url
 from ai_job_hunter.config import AppContext
 from ai_job_hunter.crew.flow import (
     generate_application_package_for_job,
@@ -607,78 +606,23 @@ def _render_tab_run_search(ctx: AppContext) -> None:
 
 def _render_tab_manual_job(ctx: AppContext, store: IndexStore) -> None:
     st.markdown("### Analisar Vaga Avulsa")
-    st.caption(
-        "Cole o link da vaga para tentar preencher os campos automaticamente, "
-        "ou preencha/cole a descrição direto abaixo."
-    )
-
-    # Inicializa estado dos campos do formulário
-    st.session_state.setdefault("manual_url_input", "")
-    st.session_state.setdefault("manual_title", "")
-    st.session_state.setdefault("manual_company", "")
-    st.session_state.setdefault("manual_location", "")
-    st.session_state.setdefault("manual_work_mode", "unknown")
-    st.session_state.setdefault("manual_url", "")
-    st.session_state.setdefault("manual_description", "")
-
-    ucol1, ucol2 = st.columns([3.2, 1.1])
-    with ucol1:
-        import_url = st.text_input(
-            "Link da vaga para importar",
-            placeholder="https://empresa.inhire.app/vagas/... ou LinkedIn / Greenhouse / Lever",
-            label_visibility="collapsed",
-            key="manual_url_input",
-        )
-    with ucol2:
-        if st.button("📥 Carregar do Link", use_container_width=True):
-            if not import_url.strip():
-                st.warning("Cole o link da vaga primeiro.")
-            else:
-                try:
-                    with st.spinner("Lendo dados públicos da página..."):
-                        draft = fetch_job_from_url(import_url)
-                    st.session_state["manual_title"] = draft.title
-                    st.session_state["manual_company"] = draft.company
-                    st.session_state["manual_location"] = draft.location
-                    st.session_state["manual_work_mode"] = draft.work_mode
-                    st.session_state["manual_url"] = draft.url
-                    if draft.description:
-                        st.session_state["manual_description"] = draft.description
-                    st.session_state["manual_import_warning"] = draft.warning
-                    st.session_state["manual_import_partial"] = draft.partial
-                    st.rerun()
-                except Exception as exc:
-                    st.error(f"Não foi possível carregar o link: {exc}")
-
-    if st.session_state.get("manual_import_warning"):
-        st.warning(st.session_state["manual_import_warning"])
-    elif st.session_state.get("manual_import_partial") is False and st.session_state.get("manual_url"):
-        st.success("Dados carregados do link! Revise abaixo e clique em **Analisar Vaga**.")
-
-    mode_options = ["unknown", "remote", "hybrid", "onsite"]
-    if st.session_state["manual_work_mode"] not in mode_options:
-        st.session_state["manual_work_mode"] = "unknown"
+    st.caption("Cole uma vaga encontrada fora da busca automática para gerar score, análise e currículo PDF.")
 
     with st.form("manual_job_form"):
         col1, col2 = st.columns(2)
-        title = col1.text_input("Título da vaga *", key="manual_title")
-        company = col2.text_input("Empresa *", key="manual_company")
+        title = col1.text_input("Título da vaga *")
+        company = col2.text_input("Empresa *")
 
         col3, col4, col5 = st.columns(3)
-        location = col3.text_input(
-            "Localização",
-            placeholder="Ex.: Remoto / São Paulo",
-            key="manual_location",
-        )
+        location = col3.text_input("Localização", placeholder="Ex.: Remoto / São Paulo")
         work_mode = col4.selectbox(
             "Modalidade",
-            options=mode_options,
+            options=["unknown", "remote", "hybrid", "onsite"],
             format_func=lambda m: MODE_LABELS.get(m, m),
-            key="manual_work_mode",
         )
-        url = col5.text_input("Link da vaga (opcional)", key="manual_url")
+        url = col5.text_input("Link da vaga (opcional)")
 
-        description = st.text_area("Descrição completa da vaga *", height=220, key="manual_description")
+        description = st.text_area("Descrição completa da vaga *", height=200)
         force_pack = st.checkbox("Gerar currículo PDF mesmo abaixo do score mínimo", value=False)
         submitted = st.form_submit_button("Analisar Vaga", type="primary")
 

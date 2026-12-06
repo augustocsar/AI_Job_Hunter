@@ -12,7 +12,6 @@ from ai_job_hunter.collectors.base import BaseCollector, CollectorError
 from ai_job_hunter.collectors.dry_run import DryRunCollector
 from ai_job_hunter.collectors.manual import build_manual_job
 from ai_job_hunter.collectors.normalizer import deduplicate_jobs
-from ai_job_hunter.collectors.url_importer import ImportedJobDraft, fetch_job_from_url, parse_job_html
 from ai_job_hunter.config import AppContext
 from ai_job_hunter.models.job import RawJob
 
@@ -120,11 +119,8 @@ __all__ = [
     "CollectionReport",
     "CollectorError",
     "DryRunCollector",
-    "ImportedJobDraft",
     "build_enabled_collectors",
     "build_manual_job",
     "collect_jobs",
     "deduplicate_jobs",
-    "fetch_job_from_url",
-    "parse_job_html",
 ]

@@ -1,0 +1,40 @@
+# ==============================================================================
+# AI_Job_Hunter — Configuração de Fontes de Coleta
+# Copie para config/search.yaml e personalize (config/search.yaml é ignorado no git).
+# ==============================================================================
+
+defaults:
+  max_jobs_per_source: 15
+  posted_within_days: 7
+
+sources:
+  apify_linkedin:
+    enabled: true
+    # Actor público (sem login/cookies do LinkedIn)
+    actor_id: "curious_coder/linkedin-jobs-scraper"
+    timeout_secs: 180
+    max_items: 15
+    queries:
+      - keywords: "AI Engineer OR Python Developer"
+        location: "Brazil"
+        remote_only: true
+
+  apify_indeed:
+    enabled: true
+    # Actor público (sem login/cookies)
+    actor_id: "misceres/indeed-scraper"
+    timeout_secs: 180
+    max_items: 15
+    queries:
+      - keywords: "Python AI Engineer"
+        country: "BR"
+        location: "Remote"
+
+  adzuna:
+    enabled: true
+    country: "br"
+    max_days_old: 7
+    max_items: 15
+    queries:
+      - what: "python ai engineer"
+        where: ""

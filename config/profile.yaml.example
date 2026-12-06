@@ -1,0 +1,39 @@
+# ==============================================================================
+# AI_Job_Hunter — Perfil, Preferências, Rubrica e Dealbreakers
+# Copie para config/profile.yaml e personalize (config/profile.yaml é ignorado no git).
+# ==============================================================================
+
+# Caminho para seu currículo (PDF, DOCX, MD ou TXT)
+resume_path: "data/meu_curriculo.pdf"
+
+preferences:
+  target_roles:
+    - "AI Engineer"
+    - "Backend Python Engineer"
+    - "LLM / Agent Engineer"
+  allowed_work_modes:
+    - "remote"
+    - "hybrid"
+  # Opcional: salário mínimo mensal em BRL (ex.: 10000). Deixe null se não quiser filtrar.
+  min_salary_monthly_brl: null
+  languages:
+    pt: "native"
+    en: "advanced"
+  excluded_keywords:
+    - "estágio"
+    - "intern"
+    - "internship"
+    - "presencial obrigatório"
+
+scoring:
+  # Score mínimo (0-100) para acionar automaticamente o Application Assistant
+  min_score_to_apply: 70
+  weights:
+    technical_stack: 0.40
+    seniority_experience: 0.25
+    domain_responsibilities: 0.20
+    language_culture_mode: 0.15
+  # Opções: "penalize_and_block" (avalia tudo mas penaliza e bloqueia pacote)
+  # ou "skip_before_llm" (descarta vagas com dealbreaker objetivo logo após o Parser)
+  dealbreaker_policy: "penalize_and_block"
+  dealbreaker_penalty: 35

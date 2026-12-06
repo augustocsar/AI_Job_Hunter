@@ -1,0 +1,32 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+dist/
+build/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Virtual environments
+.venv/
+venv/
+env/
+
+# Secrets & user configs (NUNCA commitar)
+.env
+.env.*
+!.env.example
+config/search.yaml
+config/profile.yaml
+
+# Runtime data & generated artifacts (NUNCA commitar)
+data/
+outputs/
+
+# OS / IDE
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

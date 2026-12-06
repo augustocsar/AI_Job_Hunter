@@ -1,0 +1,52 @@
+{
+  "jobs": [
+    {
+      "source": "apify_linkedin",
+      "source_id": "li-001",
+      "title": "Senior AI Engineer (Python / CrewAI / LLMs)",
+      "company": "AetherTech Labs Inc.",
+      "location": "Remote - LATAM / Brazil",
+      "work_mode": "remote",
+      "salary_raw": "USD 5,000 - 6,500 / month",
+      "url": "https://www.linkedin.com/jobs/view/123456789/?utm_source=linkedin&trk=public_jobs",
+      "posted_at": "2026-12-05",
+      "description": "We are looking for a Senior AI Engineer to design and deploy multi-agent LLM workflows in production. Requirements: 4+ years with Python, strong experience with FastAPI, Pydantic, CrewAI or LangGraph, RAG pipelines, REST APIs, and cloud deployments (AWS or GCP). English advanced/fluent is required. Nice to have: Docker, Kubernetes, evaluation frameworks, Streamlit dashboards."
+    },
+    {
+      "source": "adzuna",
+      "source_id": "adz-001",
+      "title": "Senior AI Engineer (Python / CrewAI / LLMs)",
+      "company": "AetherTech Labs",
+      "location": "Remote",
+      "work_mode": "remote",
+      "salary_raw": "USD 5,000 - 6,500 / month",
+      "url": "https://www.adzuna.com/land/ad/987654321",
+      "posted_at": "2026-12-05",
+      "description": "Short cross-posted version from Adzuna for the same Senior AI Engineer position at AetherTech Labs requiring Python and LLMs."
+    },
+    {
+      "source": "adzuna",
+      "source_id": "adz-002",
+      "title": "Engenheiro Backend Python Pleno/Sênior",
+      "company": "NuvemPay Pagamentos Ltda",
+      "location": "São Paulo, SP (Remoto)",
+      "work_mode": "remote",
+      "salary_raw": "R$ 13.000 - R$ 16.000 CLT",
+      "url": "https://www.adzuna.com.br/details/44556677",
+      "posted_at": "2026-12-04",
+      "description": "Buscamos pessoa Engenheira Backend Python para atuar em microsserviços de alta escala e automações com IA generativa. Requisitos obrigatórios: Python 3.11+, FastAPI ou Django, PostgreSQL, Docker, testes automatizados com pytest e integração com APIs REST. Diferenciais: experiência com LLMs, OpenAI/Gemini API, mensageria (RabbitMQ/Kafka) e AWS. Modalidade 100% remota."
+    },
+    {
+      "source": "apify_indeed",
+      "source_id": "ind-003",
+      "title": "Desenvolvedor Java Legado Presencial Obrigatório",
+      "company": "Banco Tradicional S.A.",
+      "location": "São Paulo, SP",
+      "work_mode": "onsite",
+      "salary_raw": "R$ 9.000",
+      "url": "https://br.indeed.com/viewjob?jk=abc12345&utm_campaign=job_alert",
+      "posted_at": "2026-12-03",
+      "description": "Atuação 100% presencial obrigatório em escritório na Avenida Paulista. Requisitos obrigatórios: Java 8, Spring Boot, Oracle PL/SQL, SOAP, WebSphere. Não oferecemos trabalho remoto ou híbrido."
+    }
+  ]
+}

@@ -1,4 +1,4 @@
-"""Dashboard local em Streamlit (Ranking, Executar Busca, Vaga Avulsa, Perfil & Configurações)."""
+"""Dashboard local em Streamlit — UI Dark minimalista e intuitiva."""
 
 from __future__ import annotations
 
@@ -8,6 +8,7 @@ import threading
 import traceback
 from pathlib import Path
 
+import pandas as pd
 import streamlit as st
 from streamlit.runtime.scriptrunner import add_script_run_ctx, get_script_run_ctx
 import yaml
@@ -19,6 +20,13 @@ from ai_job_hunter.crew.flow import (
     process_single_job,
     resolve_backend,
     run_job_hunter_flow,
+)
+from ai_job_hunter.dashboard.styles import (
+    CUSTOM_CSS,
+    render_dimension_bars_html,
+    render_job_hero_html,
+    render_kpi_cards_html,
+    render_skill_pills_html,
 )
 from ai_job_hunter.models.application import ApplicationPackage
 from ai_job_hunter.models.evaluation import JobEvaluation, JobIndexEntry, JobStatus
@@ -34,11 +42,31 @@ from ai_job_hunter.profile.extractor import load_candidate_profile
 from ai_job_hunter.storage.index_store import IndexStore
 
 STATUS_OPTIONS: list[JobStatus] = ["nova", "salva", "aplicada", "entrevista", "descartada"]
-RECOMMENDATION_LABELS = {
-    "strong_apply": "Candidatura Forte",
+STATUS_LABELS: dict[str, str] = {
+    "nova": "Nova",
+    "salva": "Salva",
+    "aplicada": "Aplicada",
+    "entrevista": "Entrevista",
+    "descartada": "Descartada",
+}
+RECOMMENDATION_LABELS: dict[str, str] = {
+    "strong_apply": "Forte",
     "apply": "Recomendada",
     "consider": "Avaliar",
     "skip": "Descartar",
+}
+SOURCE_LABELS: dict[str, str] = {
+    "apify_linkedin": "LinkedIn",
+    "apify_indeed": "Indeed",
+    "adzuna": "Adzuna",
+    "manual": "Manual",
+    "dry_run": "Dry-Run",
+}
+MODE_LABELS: dict[str, str] = {
+    "remote": "Remoto",
+    "hybrid": "Híbrido",
+    "onsite": "Presencial",
+    "unknown": "Não inf.",
 }
 
 
@@ -50,16 +78,6 @@ def _atomic_write_yaml(path: Path, data: dict) -> None:
     os.replace(tmp_path, path)
 
 
-def _score_badge(score: float, blocked: bool = False) -> str:
-    if blocked or score < 50:
-        return f"🔴 {score:.1f}"
-    if score >= 80:
-        return f"🟢 {score:.1f}"
-    if score >= 70:
-        return f"🔵 {score:.1f}"
-    return f"🟡 {score:.1f}"
-
-
 def _load_json_safe(path: Path) -> dict | None:
     if not path.exists():
         return None
@@ -69,334 +87,447 @@ def _load_json_safe(path: Path) -> dict | None:
         return None
 
 
-def _render_sidebar(ctx: AppContext, store: IndexStore) -> None:
-    st.sidebar.title("🎯 AI_Job_Hunter")
-    st.sidebar.caption("CrewAI Flows · Apify · Adzuna")
+def _format_sources(entry: JobIndexEntry) -> str:
+    raw_list = entry.merged_sources or [entry.source]
+    return " + ".join(SOURCE_LABELS.get(s, s) for s in raw_list)
+
+
+def _render_sidebar(ctx: AppContext) -> None:
+    st.sidebar.markdown(
+        '<div class="sidebar-brand">AI_Job_Hunter</div>'
+        '<div class="sidebar-sub">CrewAI Flows · Apify · Adzuna</div>',
+        unsafe_allow_html=True,
+    )
 
     resume_path = ctx.resolve_resume_path()
-    st.sidebar.subheader("Perfil & Currículo")
     if resume_path.exists():
-        st.sidebar.success(f"Currículo ativo: `{resume_path.name}`")
-    else:
-        st.sidebar.warning(
-            "Nenhum currículo enviado ainda. Envie seu PDF/DOCX/MD na aba **⚙️ Perfil & Configurações**."
+        st.sidebar.markdown(
+            f"""
+            <div class="sidebar-cv">
+              <div class="sidebar-cv-title">Currículo Ativo</div>
+              <div class="sidebar-cv-name">{resume_path.name}</div>
+            </div>
+            """,
+            unsafe_allow_html=True,
         )
+    else:
+        st.sidebar.warning("Envie seu currículo na aba **Perfil**.")
 
+    creds = ctx.env.credential_status()
+    llm_ok = ctx.env.has_llm_key_for_model(ctx.env.llm_fast)
+    fast_short = ctx.env.llm_fast.split("/")[-1]
+    smart_short = ctx.env.llm_smart.split("/")[-1]
+
+    st.sidebar.markdown(
+        f"""
+        <div class="sidebar-cv">
+          <div class="sidebar-cv-title">Conexões (.env)</div>
+          <div class="cred-row">
+            <span>Triagem ({fast_short})</span>
+            <span class="{'dot-ok' if llm_ok else 'dot-warn'}">{'● Ativo' if llm_ok else '○ Ausente'}</span>
+          </div>
+          <div class="cred-row">
+            <span>Análise ({smart_short})</span>
+            <span class="{'dot-ok' if llm_ok else 'dot-warn'}">{'● Ativo' if llm_ok else '○ Ausente'}</span>
+          </div>
+          <div class="cred-row">
+            <span>Apify</span>
+            <span class="{'dot-ok' if creds['apify'] else 'dot-warn'}">{'● Ativo' if creds['apify'] else '○ Ausente'}</span>
+          </div>
+          <div class="cred-row">
+            <span>Adzuna</span>
+            <span class="{'dot-ok' if creds['adzuna'] else 'dot-warn'}">{'● Ativo' if creds['adzuna'] else '○ Opcional'}</span>
+          </div>
+        </div>
+        """,
+        unsafe_allow_html=True,
+    )
+
+    st.sidebar.caption(
+        f"Corte automático de PDF: **{ctx.profile_config.scoring.min_score_to_apply:.0f}/100**"
+    )
+
+
+def _render_job_details(ctx: AppContext, store: IndexStore, entry: JobIndexEntry) -> None:
+    job_dir = Path(entry.output_dir)
+    parsed_data = _load_json_safe(job_dir / "parsed_job.json")
+    eval_data = _load_json_safe(job_dir / "evaluation.json")
+    pack_data = _load_json_safe(job_dir / "application_pack.json")
+
+    parsed_job = ParsedJob.model_validate(parsed_data) if parsed_data else None
+    evaluation = JobEvaluation.model_validate(eval_data) if eval_data else None
+    package = ApplicationPackage.model_validate(pack_data) if pack_data else None
+
+    st.markdown(
+        render_job_hero_html(
+            title=entry.title,
+            company=entry.company,
+            location=entry.location,
+            work_mode_label=MODE_LABELS.get(entry.work_mode, entry.work_mode),
+            source_label=_format_sources(entry),
+            language=entry.detected_language or "en",
+            score=entry.final_score,
+            recommendation_label=RECOMMENDATION_LABELS.get(entry.recommendation, entry.recommendation),
+            blocked=bool(entry.dealbreaker_flags),
+        ),
+        unsafe_allow_html=True,
+    )
+
+    # Barra de ações rápida logo abaixo do cabeçalho
+    pdf_file = Path(entry.pdf_path) if entry.pdf_path else (job_dir / "tailored_resume.pdf")
+    md_resume_file = job_dir / "tailored_resume.md"
+
+    act1, act2, act3, act4 = st.columns([1.4, 1.1, 1.3, 1.4])
+    with act1:
+        if pdf_file.exists():
+            st.download_button(
+                "📄 Baixar Currículo PDF",
+                data=pdf_file.read_bytes(),
+                file_name=f"CV_{entry.company}_{entry.title}.pdf".replace(" ", "_"),
+                mime="application/pdf",
+                type="primary",
+                use_container_width=True,
+                key=f"hero_pdf_{entry.job_id}",
+            )
+        else:
+            if st.button(
+                "✨ Gerar Pacote e PDF",
+                type="primary",
+                use_container_width=True,
+                key=f"hero_gen_{entry.job_id}",
+            ):
+                try:
+                    profile, _ = load_candidate_profile(
+                        resume_path=ctx.resolve_resume_path(),
+                        cache_path=ctx.resume_cache_path,
+                        env=ctx.env,
+                        use_llm=True,
+                    )
+                    backend = resolve_backend(ctx, mock_llm=False)
+                    with st.spinner("Gerando currículo adaptado, carta e PDF ATS..."):
+                        generate_application_package_for_job(
+                            ctx=ctx,
+                            job_id=entry.job_id,
+                            profile=profile,
+                            index_store=store,
+                            backend=backend,
+                        )
+                    st.toast("Pacote e PDF gerados com sucesso!")
+                    st.rerun()
+                except Exception as exc:
+                    st.error(f"Erro ao gerar pacote: {exc}")
+
+    with act2:
+        if entry.url:
+            st.link_button("🔗 Abrir Vaga", entry.url, use_container_width=True)
+        else:
+            st.button("Sem link", disabled=True, use_container_width=True, key=f"nolink_{entry.job_id}")
+
+    with act3:
+        if md_resume_file.exists():
+            st.download_button(
+                "📝 Baixar CV (.md)",
+                data=md_resume_file.read_text(encoding="utf-8"),
+                file_name=f"CV_{entry.company}_{entry.title}.md".replace(" ", "_"),
+                mime="text/markdown",
+                use_container_width=True,
+                key=f"hero_md_{entry.job_id}",
+            )
+
+    with act4:
+        current_idx = STATUS_OPTIONS.index(entry.status) if entry.status in STATUS_OPTIONS else 0
+        new_status = st.selectbox(
+            "Status",
+            options=STATUS_OPTIONS,
+            format_func=lambda s: f"Status: {STATUS_LABELS.get(s, s)}",
+            index=current_idx,
+            label_visibility="collapsed",
+            key=f"status_{entry.job_id}",
+        )
+        if new_status != entry.status:
+            store.update_status(entry.job_id, new_status)
+            st.toast(f"Status atualizado para {STATUS_LABELS[new_status]}")
+            st.rerun()
+
+    if evaluation is None:
+        st.warning("Arquivo evaluation.json não encontrado para esta vaga.")
+        return
+
+    mr = evaluation.match_result
+    ca = evaluation.career_analysis
+    dims = mr.dimensions
+
+    if mr.dealbreaker_flags:
+        st.error("**Dealbreakers acionados:**\n" + "\n".join(f"- {f}" for f in mr.dealbreaker_flags))
+
+    st.markdown(
+        render_dimension_bars_html(
+            [
+                ("Stack Técnica", dims.technical_stack_score),
+                ("Senioridade", dims.seniority_experience_score),
+                ("Domínio", dims.domain_responsibilities_score),
+                ("Idioma & Modo", dims.language_culture_mode_score),
+            ]
+        ),
+        unsafe_allow_html=True,
+    )
+
+    tab_an, tab_pack, tab_cv = st.tabs(
+        ["Resumo & Análise (PT-BR)", "Carta & LinkedIn", "Currículo Adaptado"]
+    )
+
+    with tab_an:
+        if parsed_job and parsed_job.summary_pt:
+            st.markdown(f"**Sobre a vaga:** {parsed_job.summary_pt}")
+        st.markdown(f"**Parecer:** {ca.executive_summary}")
+
+        sk1, sk2 = st.columns(2)
+        with sk1:
+            st.markdown("**Skills que você atende**")
+            st.markdown(render_skill_pills_html(dims.matched_skills, "green"), unsafe_allow_html=True)
+        with sk2:
+            st.markdown("**Requisitos faltantes (Gaps)**")
+            st.markdown(
+                render_skill_pills_html(dims.missing_required_skills, "red"),
+                unsafe_allow_html=True,
+            )
+
+        c_str, c_gap = st.columns(2)
+        with c_str:
+            st.markdown("**Pontos Fortes**")
+            for item in ca.strengths:
+                st.markdown(f"- {item}")
+        with c_gap:
+            st.markdown("**Riscos & Pontos de Atenção**")
+            for item in ca.gaps_and_risks:
+                st.markdown(f"- {item}")
+
+        if ca.mitigation_tips:
+            st.markdown("**Como se posicionar / Mitigar gaps**")
+            for tip in ca.mitigation_tips:
+                st.markdown(f"- {tip}")
+
+        with st.expander("Justificativa detalhada por dimensão"):
+            st.markdown(
+                f"- **Stack Técnica ({dims.technical_stack_score:.0f}):** {dims.technical_stack_reason}\n"
+                f"- **Senioridade ({dims.seniority_experience_score:.0f}):** {dims.seniority_experience_reason}\n"
+                f"- **Domínio ({dims.domain_responsibilities_score:.0f}):** {dims.domain_responsibilities_reason}\n"
+                f"- **Idioma/Modo ({dims.language_culture_mode_score:.0f}):** {dims.language_culture_mode_reason}\n"
+                f"- **Veredito:** {ca.verdict_rationale}"
+            )
+
+    with tab_pack:
+        if package is not None:
+            st.markdown("**Palavras-chave ATS prioritárias**")
+            st.markdown(
+                render_skill_pills_html(package.ats_keywords_to_highlight, "neutral"),
+                unsafe_allow_html=True,
+            )
+            st.markdown("**Mensagem curta para Recrutador (LinkedIn)**")
+            st.code(package.linkedin_recruiter_message, language=None)
+
+            st.markdown("**Carta de Apresentação (Cover Letter)**")
+            st.code(package.cover_letter, language=None)
+
+            if package.resume_adjustments:
+                with st.expander(f"Ajustes sugeridos no currículo ({len(package.resume_adjustments)})"):
+                    for adj in package.resume_adjustments:
+                        st.markdown(
+                            f"- **{adj.section}:** _{adj.original_focus}_ → **{adj.suggested_rewrite}**\n"
+                            f"  <span style='color:#9CA3AF;font-size:0.85rem;'>Motivo: {adj.reason}</span>",
+                            unsafe_allow_html=True,
+                        )
+        else:
+            st.info(
+                "Pacote ainda não gerado para esta vaga. Clique em **✨ Gerar Pacote e PDF** no topo do card se quiser prepará-lo agora."
+            )
+
+    with tab_cv:
+        if md_resume_file.exists():
+            st.markdown(md_resume_file.read_text(encoding="utf-8"))
+        else:
+            st.info("Currículo adaptado ainda não gerado para esta vaga.")
+
+
+def _render_tab_ranking(ctx: AppContext, store: IndexStore) -> None:
     all_entries = store.all_entries()
     min_cut = ctx.profile_config.scoring.min_score_to_apply
-    col1, col2 = st.sidebar.columns(2)
-    col1.metric("Indexadas", len(all_entries))
-    col2.metric(
-        "Recomendadas",
-        sum(1 for e in all_entries if e.final_score >= min_cut and e.should_apply),
-    )
-    col3, col4 = st.sidebar.columns(2)
-    col3.metric("Novas", sum(1 for e in all_entries if e.status == "nova"))
-    col4.metric("Aplicadas", sum(1 for e in all_entries if e.status == "aplicada"))
 
-    st.sidebar.divider()
-    st.sidebar.subheader("Credenciais (.env)")
-    creds = ctx.env.credential_status()
-    st.sidebar.markdown(
-        "\n".join(
-            [
-                f"- **LLM FAST (`{ctx.env.llm_fast}`):** {'✅' if ctx.env.has_llm_key_for_model(ctx.env.llm_fast) else '⚠️ Ausente'}",
-                f"- **LLM SMART (`{ctx.env.llm_smart}`):** {'✅' if ctx.env.has_llm_key_for_model(ctx.env.llm_smart) else '⚠️ Ausente'}",
-                f"- **Apify:** {'✅ Configurado' if creds['apify'] else '⚠️ Ausente'}",
-                f"- **Adzuna:** {'✅ Configurado' if creds['adzuna'] else '⚠️ Ausente'}",
-            ]
-        )
+    st.markdown(
+        render_kpi_cards_html(
+            total=len(all_entries),
+            above_cut=sum(1 for e in all_entries if e.final_score >= min_cut and not e.dealbreaker_flags),
+            with_pdf=sum(1 for e in all_entries if e.has_application_pack),
+            applied=sum(1 for e in all_entries if e.status == "aplicada"),
+            min_cut=min_cut,
+        ),
+        unsafe_allow_html=True,
     )
 
+    if not all_entries:
+        st.info(
+            "Nenhuma vaga analisada ainda. Envie seu currículo em **Perfil** e rode sua primeira busca em **Buscar Vagas**."
+        )
+        return
 
-def _render_tab_settings(ctx: AppContext) -> None:
-    st.subheader("Perfil, Currículo & Parâmetros de Busca")
-    st.caption(
-        "Faça upload do seu currículo e ajuste suas preferências e queries diretamente aqui. "
-        "As alterações são salvas localmente em `data/`, `config/profile.yaml` e `config/search.yaml`."
+    # Barra compacta de filtro rápido (sem poluir a tela)
+    fcol1, fcol2 = st.columns([2.2, 1.3])
+    with fcol1:
+        quick_filter = st.segmented_control(
+            "Filtro rápido",
+            options=["Todas", "Com PDF", f"Score >= {min_cut:.0f}", "Remoto", "Aplicadas"],
+            default="Todas",
+            label_visibility="collapsed",
+        ) or "Todas"
+    with fcol2:
+        search_query = st.text_input(
+            "Buscar",
+            placeholder="Filtrar por cargo ou empresa...",
+            label_visibility="collapsed",
+        )
+
+    # Filtros avançados recolhidos por padrão
+    with st.expander("Mais filtros"):
+        ac1, ac2, ac3, ac4 = st.columns(4)
+        min_score = ac1.slider("Score mínimo", 0, 100, 0)
+        statuses = ac2.multiselect(
+            "Status",
+            options=STATUS_OPTIONS,
+            format_func=lambda s: STATUS_LABELS.get(s, s),
+            default=[],
+        )
+        available_sources = sorted({e.source for e in all_entries})
+        sources = ac3.multiselect(
+            "Fonte",
+            options=available_sources,
+            format_func=lambda s: SOURCE_LABELS.get(s, s),
+            default=[],
+        )
+        work_modes = ac4.multiselect(
+            "Modalidade",
+            options=["remote", "hybrid", "onsite", "unknown"],
+            format_func=lambda m: MODE_LABELS.get(m, m),
+            default=[],
+        )
+
+    eff_min_score = float(min_score)
+    eff_modes = list(work_modes) if work_modes else None
+    eff_statuses = list(statuses) if statuses else None
+
+    if quick_filter == f"Score >= {min_cut:.0f}":
+        eff_min_score = max(eff_min_score, min_cut)
+    elif quick_filter == "Remoto":
+        eff_modes = ["remote"]
+    elif quick_filter == "Aplicadas":
+        eff_statuses = ["aplicada"]
+
+    filtered = store.list_jobs(
+        min_score=eff_min_score,
+        sources=sources or None,
+        work_modes=eff_modes,
+        statuses=eff_statuses,  # type: ignore[arg-type]
+        query=search_query or None,
+    )
+    if quick_filter == "Com PDF":
+        filtered = [e for e in filtered if e.has_application_pack]
+
+    if not filtered:
+        st.warning("Nenhuma vaga corresponde ao filtro selecionado.")
+        return
+
+    df = pd.DataFrame(
+        [
+            {
+                "Score": round(e.final_score, 1),
+                "Cargo": e.title,
+                "Empresa": e.company,
+                "Modalidade": MODE_LABELS.get(e.work_mode, e.work_mode),
+                "Fonte": _format_sources(e),
+                "Status": STATUS_LABELS.get(e.status, e.status),
+                "PDF": "Pronto" if e.has_application_pack else "—",
+            }
+            for e in filtered
+        ]
     )
 
-    # 1. Upload de currículo
-    st.markdown("### 1. Seu Currículo (PDF, DOCX, MD ou TXT)")
-    current_resume = ctx.resolve_resume_path()
-    if current_resume.exists():
-        st.success(f"Currículo atualmente configurado: `{ctx.profile_config.resume_path}`")
-    else:
-        st.info("Envie seu currículo abaixo para ativá-lo automaticamente no sistema.")
-
-    uploaded_cv = st.file_uploader(
-        "Enviar currículo",
-        type=["pdf", "docx", "md", "txt"],
-        help="O arquivo é salvo apenas localmente em data/ (ignorado no git).",
+    st.caption(f"Mostrando **{len(filtered)}** vaga(s) — clique em qualquer linha para abrir a análise abaixo.")
+    selection = st.dataframe(
+        df,
+        use_container_width=True,
+        hide_index=True,
+        on_select="rerun",
+        selection_mode="single-row",
+        height=min(390, 42 + len(filtered) * 35),
+        column_config={
+            "Score": st.column_config.ProgressColumn(
+                "Score",
+                format="%.1f",
+                min_value=0.0,
+                max_value=100.0,
+                width="small",
+            ),
+            "Cargo": st.column_config.TextColumn("Cargo", width="large"),
+            "Empresa": st.column_config.TextColumn("Empresa", width="medium"),
+            "Modalidade": st.column_config.TextColumn("Modalidade", width="small"),
+            "Fonte": st.column_config.TextColumn("Fonte", width="small"),
+            "Status": st.column_config.TextColumn("Status", width="small"),
+            "PDF": st.column_config.TextColumn("PDF", width="small"),
+        },
     )
-    if uploaded_cv is not None:
-        if st.button("💾 Salvar Currículo Enviado", type="primary"):
-            ctx.data_dir.mkdir(parents=True, exist_ok=True)
-            safe_name = Path(uploaded_cv.name).name
-            dest_path = ctx.data_dir / safe_name
-            dest_path.write_bytes(uploaded_cv.getbuffer())
 
-            rel_path = f"data/{safe_name}"
-            updated_profile = ctx.profile_config.model_copy(update={"resume_path": rel_path})
-            profile_yaml_path = ctx.root_dir / "config" / "profile.yaml"
-            _atomic_write_yaml(profile_yaml_path, updated_profile.model_dump(mode="json"))
-            st.success(f"Currículo salvo em `{rel_path}` e vinculado em `config/profile.yaml`!")
-            st.rerun()
+    selected_rows = selection.selection.rows if selection and selection.selection else []
+    selected_idx = selected_rows[0] if selected_rows else 0
+    selected_idx = min(selected_idx, len(filtered) - 1)
 
-    st.divider()
-
-    # 2. Preferências, Dealbreakers e Scoring
-    st.markdown("### 2. Preferências, Dealbreakers & Rubrica")
-    prefs = ctx.profile_config.preferences
-    scoring = ctx.profile_config.scoring
-
-    with st.form("profile_settings_form"):
-        pcol1, pcol2 = st.columns(2)
-        target_roles_text = pcol1.text_area(
-            "Cargos-alvo (um por linha)",
-            value="\n".join(prefs.target_roles),
-            height=110,
-        )
-        excluded_kw_text = pcol2.text_area(
-            "Palavras-chave excluídas / Dealbreakers (uma por linha)",
-            value="\n".join(prefs.excluded_keywords),
-            height=110,
-        )
-
-        pcol3, pcol4, pcol5 = st.columns(3)
-        allowed_modes = pcol3.multiselect(
-            "Modalidades permitidas",
-            options=["remote", "hybrid", "onsite"],
-            default=[m for m in prefs.allowed_work_modes if m in {"remote", "hybrid", "onsite"}],
-        )
-        min_salary = pcol4.number_input(
-            "Salário mínimo mensal BRL (0 = sem filtro)",
-            min_value=0.0,
-            step=500.0,
-            value=float(prefs.min_salary_monthly_brl or 0.0),
-        )
-        min_score_apply = pcol5.slider(
-            "Score mínimo para Application Assistant",
-            min_value=0,
-            max_value=100,
-            value=int(scoring.min_score_to_apply),
-        )
-
-        scol1, scol2, scol3, scol4 = st.columns(4)
-        w_tech = scol1.number_input("Peso Stack Técnica", 0.0, 1.0, float(scoring.weights.technical_stack), 0.05)
-        w_sen = scol2.number_input("Peso Senioridade", 0.0, 1.0, float(scoring.weights.seniority_experience), 0.05)
-        w_dom = scol3.number_input("Peso Domínio", 0.0, 1.0, float(scoring.weights.domain_responsibilities), 0.05)
-        w_lang = scol4.number_input("Peso Idioma/Modo", 0.0, 1.0, float(scoring.weights.language_culture_mode), 0.05)
-
-        dcol1, dcol2 = st.columns(2)
-        policy_options = ["penalize_and_block", "skip_before_llm"]
-        deal_policy = dcol1.selectbox(
-            "Política de Dealbreaker",
-            options=policy_options,
-            index=policy_options.index(scoring.dealbreaker_policy),
-        )
-        deal_penalty = dcol2.slider(
-            "Penalidade de Dealbreaker (pontos)",
-            min_value=0,
-            max_value=100,
-            value=int(scoring.dealbreaker_penalty),
-        )
-
-        save_profile = st.form_submit_button("💾 Salvar Preferências & Rubrica")
-
-    if save_profile:
-        try:
-            new_profile = ProfileConfig.model_validate(
-                {
-                    "resume_path": ctx.profile_config.resume_path,
-                    "preferences": {
-                        "target_roles": [x.strip() for x in target_roles_text.splitlines() if x.strip()],
-                        "allowed_work_modes": allowed_modes or ["remote", "hybrid"],
-                        "min_salary_monthly_brl": min_salary if min_salary > 0 else None,
-                        "languages": prefs.languages,
-                        "excluded_keywords": [x.strip() for x in excluded_kw_text.splitlines() if x.strip()],
-                    },
-                    "scoring": {
-                        "min_score_to_apply": float(min_score_apply),
-                        "weights": {
-                            "technical_stack": w_tech,
-                            "seniority_experience": w_sen,
-                            "domain_responsibilities": w_dom,
-                            "language_culture_mode": w_lang,
-                        },
-                        "dealbreaker_policy": deal_policy,
-                        "dealbreaker_penalty": float(deal_penalty),
-                    },
-                }
-            )
-            profile_yaml_path = ctx.root_dir / "config" / "profile.yaml"
-            _atomic_write_yaml(profile_yaml_path, new_profile.model_dump(mode="json"))
-            st.success("Preferências salvas em `config/profile.yaml`!")
-            st.rerun()
-        except Exception as exc:
-            st.error(f"Erro ao validar preferências: {exc}")
-
-    st.divider()
-
-    # 3. Parâmetros de Busca (Apify LinkedIn, Apify Indeed, Adzuna)
-    st.markdown("### 3. Parâmetros de Busca das Fontes (`config/search.yaml`)")
-    sc = ctx.search_config
-    li_q = sc.sources.apify_linkedin.queries[0] if sc.sources.apify_linkedin.queries else ApifyLinkedInQuery(keywords="Python AI Engineer")
-    ind_q = sc.sources.apify_indeed.queries[0] if sc.sources.apify_indeed.queries else ApifyIndeedQuery(keywords="Python AI Engineer")
-    adz_q = sc.sources.adzuna.queries[0] if sc.sources.adzuna.queries else AdzunaQuery(what="python ai engineer")
-
-    with st.form("search_settings_form"):
-        gcol1, gcol2 = st.columns(2)
-        default_limit = gcol1.number_input(
-            "Limite padrão de vagas por fonte",
-            min_value=1,
-            max_value=100,
-            value=int(sc.defaults.max_jobs_per_source),
-        )
-        posted_days = gcol2.number_input(
-            "Publicadas nos últimos (dias)",
-            min_value=1,
-            max_value=30,
-            value=int(sc.defaults.posted_within_days),
-        )
-
-        st.markdown("**Apify — LinkedIn Jobs (Actor público)**")
-        lcol1, lcol2, lcol3, lcol4 = st.columns([1, 2, 1.5, 1])
-        li_enabled = lcol1.checkbox("Ativo", value=sc.sources.apify_linkedin.enabled, key="cfg_li_en")
-        li_keywords = lcol2.text_input("Keywords LinkedIn", value=li_q.keywords)
-        li_location = lcol3.text_input("Localização LinkedIn", value=li_q.location)
-        li_remote = lcol4.checkbox("Só Remoto", value=li_q.remote_only)
-        li_actor = st.text_input("Actor ID LinkedIn", value=sc.sources.apify_linkedin.actor_id)
-
-        st.markdown("**Apify — Indeed (Actor público)**")
-        icol1, icol2, icol3, icol4 = st.columns([1, 2, 1, 1.5])
-        ind_enabled = icol1.checkbox("Ativo", value=sc.sources.apify_indeed.enabled, key="cfg_ind_en")
-        ind_keywords = icol2.text_input("Keywords Indeed", value=ind_q.keywords)
-        ind_country = icol3.text_input("País (ex.: BR, US)", value=ind_q.country)
-        ind_location = icol4.text_input("Localização Indeed", value=ind_q.location)
-        ind_actor = st.text_input("Actor ID Indeed", value=sc.sources.apify_indeed.actor_id)
-
-        st.markdown("**Adzuna — API Oficial**")
-        acol1, acol2, acol3, acol4 = st.columns([1, 2, 1, 1.5])
-        adz_enabled = acol1.checkbox("Ativo", value=sc.sources.adzuna.enabled, key="cfg_adz_en")
-        adz_what = acol2.text_input("Busca Adzuna (what)", value=adz_q.what)
-        adz_country = acol3.text_input("País Adzuna (br, us)", value=sc.sources.adzuna.country)
-        adz_where = acol4.text_input("Onde Adzuna (opcional)", value=adz_q.where)
-
-        save_search = st.form_submit_button("💾 Salvar Configuração de Busca")
-
-    if save_search:
-        try:
-            new_search = SearchConfig.model_validate(
-                {
-                    "defaults": {
-                        "max_jobs_per_source": int(default_limit),
-                        "posted_within_days": int(posted_days),
-                    },
-                    "sources": {
-                        "apify_linkedin": {
-                            "enabled": li_enabled,
-                            "actor_id": li_actor.strip(),
-                            "timeout_secs": sc.sources.apify_linkedin.timeout_secs,
-                            "max_items": int(default_limit),
-                            "queries": [
-                                {
-                                    "keywords": li_keywords.strip(),
-                                    "location": li_location.strip(),
-                                    "remote_only": li_remote,
-                                }
-                            ],
-                        },
-                        "apify_indeed": {
-                            "enabled": ind_enabled,
-                            "actor_id": ind_actor.strip(),
-                            "timeout_secs": sc.sources.apify_indeed.timeout_secs,
-                            "max_items": int(default_limit),
-                            "queries": [
-                                {
-                                    "keywords": ind_keywords.strip(),
-                                    "country": ind_country.strip(),
-                                    "location": ind_location.strip(),
-                                }
-                            ],
-                        },
-                        "adzuna": {
-                            "enabled": adz_enabled,
-                            "country": adz_country.strip().lower(),
-                            "max_days_old": int(posted_days),
-                            "max_items": int(default_limit),
-                            "queries": [
-                                {
-                                    "what": adz_what.strip(),
-                                    "where": adz_where.strip(),
-                                }
-                            ],
-                        },
-                    },
-                }
-            )
-            search_yaml_path = ctx.root_dir / "config" / "search.yaml"
-            _atomic_write_yaml(search_yaml_path, new_search.model_dump(mode="json"))
-            st.success("Configurações de busca salvas em `config/search.yaml`!")
-            st.rerun()
-        except Exception as exc:
-            st.error(f"Erro ao salvar configuração de busca: {exc}")
+    st.markdown("<div style='height:8px;'></div>", unsafe_allow_html=True)
+    _render_job_details(ctx, store, filtered[selected_idx])
 
 
 def _render_tab_run_search(ctx: AppContext) -> None:
-    st.subheader("Executar Busca Sob Demanda")
+    st.markdown("### Buscar & Analisar Vagas")
     st.caption(
-        "Selecione individualmente quais fontes executar. As vagas são normalizadas, "
-        "deduplicadas entre fontes e salvas incrementalmente."
+        "Triagem rápida em paralelo (3x): vagas fora do seu perfil são descartadas logo após o Matcher."
     )
 
     if not ctx.resolve_resume_path().exists():
-        st.warning(
-            "Antes de executar, envie seu currículo na aba **⚙️ Perfil & Configurações** "
-            "(ou informe o caminho abaixo)."
-        )
+        st.warning("Envie seu currículo primeiro na aba **Perfil & Configurações**.")
 
     creds = ctx.env.credential_status()
-    col_src1, col_src2, col_src3, col_src4 = st.columns(4)
-    use_linkedin = col_src1.checkbox(
-        "Apify LinkedIn",
+    c1, c2, c3 = st.columns(3)
+    use_linkedin = c1.toggle(
+        "LinkedIn (Apify)",
         value=ctx.search_config.sources.apify_linkedin.enabled and creds["apify"],
     )
-    use_indeed = col_src2.checkbox(
-        "Apify Indeed",
+    use_indeed = c2.toggle(
+        "Indeed (Apify)",
         value=ctx.search_config.sources.apify_indeed.enabled and creds["apify"],
     )
-    use_adzuna = col_src3.checkbox(
-        "Adzuna API",
+    use_adzuna = c3.toggle(
+        "Adzuna (API Oficial)",
         value=ctx.search_config.sources.adzuna.enabled and creds["adzuna"],
     )
-    use_dry_run = col_src4.checkbox("Modo Dry-Run (mock)", value=False)
 
-    col_cfg1, col_cfg2, col_cfg3 = st.columns(3)
-    limit = col_cfg1.slider(
-        "Limite por fonte",
+    p1, p2 = st.columns(2)
+    limit = p1.slider(
+        "Máximo de vagas por fonte",
         min_value=1,
-        max_value=50,
-        value=ctx.search_config.defaults.max_jobs_per_source,
+        max_value=30,
+        value=min(15, ctx.search_config.defaults.max_jobs_per_source),
     )
-    min_score = col_cfg2.slider(
-        "Score mínimo (Application Assistant)",
+    min_score = p2.slider(
+        "Score mínimo para gerar análise completa + PDF",
         min_value=0,
         max_value=100,
         value=int(ctx.profile_config.scoring.min_score_to_apply),
     )
-    force_reprocess = col_cfg3.checkbox("Forçar reanálise de vagas já vistas", value=False)
 
-    mock_llm = st.checkbox(
-        "Simular LLMs offline (--mock-llm, sem gasto de tokens — útil para testar)",
-        value=False,
-    )
-    resume_override_text = st.text_input(
-        "Caminho alternativo do currículo (opcional — deixe em branco para usar o currículo enviado)",
-        value="",
-    )
+    with st.expander("Opções avançadas (testes / reprocessamento)"):
+        a1, a2, a3 = st.columns(3)
+        use_dry_run = a1.checkbox("Modo Dry-Run (dados mockados)", value=False)
+        mock_llm = a2.checkbox("Simular IA offline (--mock-llm)", value=False)
+        force_reprocess = a3.checkbox("Reanalisar vagas já vistas", value=False)
 
-    if st.button("🚀 Iniciar Busca e Análise", type="primary"):
+    if st.button("🚀 Iniciar Busca", type="primary"):
         selected: list[str] = []
         if use_dry_run:
             selected = ["dry_run"]
@@ -409,7 +540,7 @@ def _render_tab_run_search(ctx: AppContext) -> None:
                 selected.append("adzuna")
 
         if not selected:
-            st.error("Selecione ao menos uma fonte de coleta.")
+            st.error("Ative ao menos uma fonte de busca.")
             return
 
         progress_bar = st.progress(0.0)
@@ -429,7 +560,6 @@ def _render_tab_run_search(ctx: AppContext) -> None:
                 pass
 
         try:
-            resume_override = Path(resume_override_text).resolve() if resume_override_text.strip() else None
             report = run_job_hunter_flow(
                 ctx=ctx,
                 selected_sources=selected,
@@ -438,7 +568,6 @@ def _render_tab_run_search(ctx: AppContext) -> None:
                 dry_run=use_dry_run,
                 force=force_reprocess,
                 mock_llm=mock_llm,
-                resume_path_override=resume_override,
                 on_progress=_on_progress,
             )
         except Exception as exc:
@@ -448,33 +577,24 @@ def _render_tab_run_search(ctx: AppContext) -> None:
             return
 
         st.success(
-            f"Rodada `{report.run_date}` finalizada! "
-            f"Processadas: **{report.processed_count}** | "
-            f"Duplicatas no lote: **{report.duplicates_removed_in_batch}** | "
-            f"Já vistas (puladas): **{report.skipped_already_seen}** | "
-            f"Pacotes + PDF gerados: **{report.packages_generated_count}**"
+            f"Concluído! **{report.processed_count}** analisadas · "
+            f"**{report.packages_generated_count}** PDFs gerados · "
+            f"**{report.duplicates_removed_in_batch}** duplicatas removidas · "
+            f"**{report.skipped_already_seen}** já vistas puladas."
         )
-        if report.summary_path:
-            st.caption(f"Resumo consolidado salvo em: `{report.summary_path}`")
         if report.source_errors:
             for src, err in report.source_errors.items():
-                st.warning(f"Erro na fonte `{src}`: {err}")
+                st.warning(f"{SOURCE_LABELS.get(src, src)}: {err}")
         if report.job_errors:
             for label, err in report.job_errors.items():
-                st.error(f"Erro na vaga `{label}`: {err}")
-        with st.expander("Logs da execução"):
+                st.error(f"{label}: {err}")
+        with st.expander("Ver logs da rodada"):
             st.text("\n".join(logs))
 
 
 def _render_tab_manual_job(ctx: AppContext, store: IndexStore) -> None:
-    st.subheader("Analisar Vaga Avulsa")
-    st.caption(
-        "Cole uma oportunidade encontrada manualmente para rodar a pipeline completa "
-        "(Parser -> Matcher -> Career Analyst -> Application Assistant + PDF)."
-    )
-
-    if not ctx.resolve_resume_path().exists():
-        st.warning("Envie seu currículo primeiro na aba **⚙️ Perfil & Configurações**.")
+    st.markdown("### Analisar Vaga Avulsa")
+    st.caption("Cole uma vaga encontrada fora da busca automática para gerar score, análise e currículo PDF.")
 
     with st.form("manual_job_form"):
         col1, col2 = st.columns(2)
@@ -482,28 +602,30 @@ def _render_tab_manual_job(ctx: AppContext, store: IndexStore) -> None:
         company = col2.text_input("Empresa *")
 
         col3, col4, col5 = st.columns(3)
-        location = col3.text_input("Localização (opcional)", value="")
-        work_mode = col4.selectbox("Modalidade", options=["unknown", "remote", "hybrid", "onsite"])
-        url = col5.text_input("URL da vaga (opcional)", value="")
+        location = col3.text_input("Localização", placeholder="Ex.: Remoto / São Paulo")
+        work_mode = col4.selectbox(
+            "Modalidade",
+            options=["unknown", "remote", "hybrid", "onsite"],
+            format_func=lambda m: MODE_LABELS.get(m, m),
+        )
+        url = col5.text_input("Link da vaga (opcional)")
 
-        description = st.text_area("Descrição completa da vaga *", height=220)
-        col_opt1, col_opt2 = st.columns(2)
-        force_pack = col_opt1.checkbox("Gerar pacote + PDF mesmo abaixo do score mínimo", value=False)
-        mock_llm = col_opt2.checkbox("Simular LLMs offline (--mock-llm)", value=False)
-        submitted = st.form_submit_button("🔎 Analisar Vaga", type="primary")
+        description = st.text_area("Descrição completa da vaga *", height=200)
+        force_pack = st.checkbox("Gerar currículo PDF mesmo abaixo do score mínimo", value=False)
+        submitted = st.form_submit_button("Analisar Vaga", type="primary")
 
     if submitted:
         if not title.strip() or not company.strip() or not description.strip():
-            st.error("Preencha título, empresa e descrição completa da vaga.")
+            st.error("Preencha título, empresa e descrição da vaga.")
             return
         try:
             profile, _ = load_candidate_profile(
                 resume_path=ctx.resolve_resume_path(),
                 cache_path=ctx.resume_cache_path,
                 env=ctx.env,
-                use_llm=not mock_llm,
+                use_llm=True,
             )
-            backend = resolve_backend(ctx, mock_llm=mock_llm)
+            backend = resolve_backend(ctx, mock_llm=False)
             typed_mode: WorkMode = work_mode  # type: ignore[assignment]
             raw_job = build_manual_job(
                 title=title,
@@ -513,7 +635,7 @@ def _render_tab_manual_job(ctx: AppContext, store: IndexStore) -> None:
                 location=location or None,
                 work_mode=typed_mode,
             )
-            with st.spinner("Executando agentes CrewAI para a vaga..."):
+            with st.spinner("Avaliando aderência e preparando materiais..."):
                 outcome = process_single_job(
                     ctx=ctx,
                     raw_job=raw_job,
@@ -523,269 +645,219 @@ def _render_tab_manual_job(ctx: AppContext, store: IndexStore) -> None:
                     force_pack=force_pack,
                 )
         except Exception as exc:
-            st.error(f"Erro ao analisar vaga avulsa: {exc}")
+            st.error(f"Erro ao analisar vaga: {exc}")
             return
 
-        st.success(
-            f"Análise concluída! Score: **{outcome.evaluation.match_result.final_score:.1f}/100** "
-            f"({RECOMMENDATION_LABELS.get(outcome.evaluation.career_analysis.recommendation, outcome.evaluation.career_analysis.recommendation)})"
+        st.success(f"Análise salva! Score: **{outcome.evaluation.match_result.final_score:.1f}/100**")
+        _render_job_details(ctx, store, outcome.index_entry)
+
+
+def _render_tab_settings(ctx: AppContext) -> None:
+    st.markdown("### Perfil, Currículo & Busca")
+
+    # 1. Currículo + prévia do que foi extraído
+    col_up, col_prev = st.columns([1, 1.3])
+    with col_up:
+        st.markdown("**Seu Currículo (PDF, DOCX ou MD)**")
+        uploaded_cv = st.file_uploader(
+            "Trocar ou enviar currículo",
+            type=["pdf", "docx", "md", "txt"],
+            label_visibility="collapsed",
         )
-        st.markdown(f"**Resumo Executivo (PT-BR):** {outcome.evaluation.career_analysis.executive_summary}")
-        if outcome.pdf_path and Path(outcome.pdf_path).exists():
-            pdf_bytes = Path(outcome.pdf_path).read_bytes()
-            st.download_button(
-                "📄 Baixar Currículo Adaptado (PDF ATS)",
-                data=pdf_bytes,
-                file_name=f"CV_{company}_{title}.pdf".replace(" ", "_"),
-                mime="application/pdf",
-            )
-
-
-def _render_job_details(ctx: AppContext, store: IndexStore, entry: JobIndexEntry) -> None:
-    job_dir = Path(entry.output_dir)
-    parsed_data = _load_json_safe(job_dir / "parsed_job.json")
-    eval_data = _load_json_safe(job_dir / "evaluation.json")
-    pack_data = _load_json_safe(job_dir / "application_pack.json")
-
-    parsed_job = ParsedJob.model_validate(parsed_data) if parsed_data else None
-    evaluation = JobEvaluation.model_validate(eval_data) if eval_data else None
-    package = ApplicationPackage.model_validate(pack_data) if pack_data else None
-
-    head_col1, head_col2 = st.columns([3, 1])
-    with head_col1:
-        st.markdown(f"### {entry.title} — {entry.company}")
-        meta_parts = [
-            f"Score: **{_score_badge(entry.final_score, bool(entry.dealbreaker_flags))}**",
-            f"Recomendação: **{RECOMMENDATION_LABELS.get(entry.recommendation, entry.recommendation)}**",
-            f"Modalidade: `{entry.work_mode}`",
-            f"Idioma: `{entry.detected_language}`",
-            f"Fontes: `{', '.join(entry.merged_sources or [entry.source])}`",
-        ]
-        st.markdown(" · ".join(meta_parts))
-        if entry.url:
-            st.markdown(f"[Abrir link original da vaga]({entry.url})")
-
-    with head_col2:
-        current_idx = STATUS_OPTIONS.index(entry.status) if entry.status in STATUS_OPTIONS else 0
-        new_status = st.selectbox(
-            "Status da candidatura",
-            options=STATUS_OPTIONS,
-            index=current_idx,
-            key=f"status_{entry.job_id}",
-        )
-        if new_status != entry.status:
-            store.update_status(entry.job_id, new_status)
-            st.toast(f"Status atualizado para '{new_status}'")
+        if uploaded_cv is not None and st.button("Salvar Currículo", type="primary"):
+            ctx.data_dir.mkdir(parents=True, exist_ok=True)
+            safe_name = Path(uploaded_cv.name).name
+            (ctx.data_dir / safe_name).write_bytes(uploaded_cv.getbuffer())
+            rel_path = f"data/{safe_name}"
+            updated_profile = ctx.profile_config.model_copy(update={"resume_path": rel_path})
+            _atomic_write_yaml(ctx.root_dir / "config" / "profile.yaml", updated_profile.model_dump(mode="json"))
+            st.toast(f"Currículo '{safe_name}' ativado!")
             st.rerun()
 
-    if evaluation is None:
-        st.warning("Arquivo evaluation.json não encontrado para esta vaga.")
-        return
-
-    mr = evaluation.match_result
-    ca = evaluation.career_analysis
-    dims = mr.dimensions
-
-    if mr.dealbreaker_flags:
-        st.error("**Dealbreakers acionados:**\n" + "\n".join(f"- {f}" for f in mr.dealbreaker_flags))
-
-    dcol1, dcol2, dcol3, dcol4 = st.columns(4)
-    dcol1.metric("Stack Técnica", f"{dims.technical_stack_score:.0f}/100")
-    dcol2.metric("Senioridade", f"{dims.seniority_experience_score:.0f}/100")
-    dcol3.metric("Domínio", f"{dims.domain_responsibilities_score:.0f}/100")
-    dcol4.metric("Idioma/Modo", f"{dims.language_culture_mode_score:.0f}/100")
-
-    sub_tab1, sub_tab2, sub_tab3 = st.tabs(
-        ["Análise de Carreira (PT-BR)", "Requisitos Extraídos", "Pacote de Candidatura & PDF"]
-    )
-
-    with sub_tab1:
-        st.markdown(f"**Resumo Executivo:** {ca.executive_summary}")
-        c_str, c_gap = st.columns(2)
-        with c_str:
-            st.markdown("**Pontos Fortes**")
-            for item in ca.strengths:
-                st.markdown(f"- ✅ {item}")
-        with c_gap:
-            st.markdown("**Gaps e Riscos**")
-            for item in ca.gaps_and_risks:
-                st.markdown(f"- ⚠️ {item}")
-        st.markdown("**Dicas de Mitigação**")
-        for tip in ca.mitigation_tips:
-            st.markdown(f"- 💡 {tip}")
-        st.markdown(f"**Veredito:** {ca.verdict_rationale}")
-
-    with sub_tab2:
-        if parsed_job:
-            st.markdown(f"**Resumo da vaga (PT-BR):** {parsed_job.summary_pt}")
-            st.markdown(
-                f"**Senioridade:** `{parsed_job.seniority}` | "
-                f"**Salário:** `{parsed_job.salary_min} - {parsed_job.salary_max} {parsed_job.salary_currency or ''}`"
-            )
-        rcol1, rcol2 = st.columns(2)
-        with rcol1:
-            st.markdown("**Skills Atendidas**")
-            st.write(", ".join(dims.matched_skills) or "Nenhuma listada")
-        with rcol2:
-            st.markdown("**Requisitos Obrigatórios Faltantes**")
-            st.write(", ".join(dims.missing_required_skills) or "Nenhum")
-        if dims.missing_nice_to_have_skills:
-            st.markdown("**Diferenciais Faltantes**")
-            st.write(", ".join(dims.missing_nice_to_have_skills))
-
-    with sub_tab3:
-        pdf_file = Path(entry.pdf_path) if entry.pdf_path else (job_dir / "tailored_resume.pdf")
-        md_resume_file = job_dir / "tailored_resume.md"
-
-        if package is not None:
-            dl_col1, dl_col2 = st.columns(2)
-            if pdf_file.exists():
-                dl_col1.download_button(
-                    "📄 Baixar Currículo Adaptado (PDF ATS)",
-                    data=pdf_file.read_bytes(),
-                    file_name=f"CV_{entry.company}_{entry.title}.pdf".replace(" ", "_"),
-                    mime="application/pdf",
-                    key=f"dl_pdf_{entry.job_id}",
-                )
-            if md_resume_file.exists():
-                dl_col2.download_button(
-                    "📝 Baixar Currículo Adaptado (Markdown)",
-                    data=md_resume_file.read_text(encoding="utf-8"),
-                    file_name=f"CV_{entry.company}_{entry.title}.md".replace(" ", "_"),
-                    mime="text/markdown",
-                    key=f"dl_md_{entry.job_id}",
-                )
-
-            st.markdown(f"**Idioma do pacote:** `{package.output_language}`")
-            st.markdown(
-                "**Palavras-chave ATS prioritárias:** "
-                + (", ".join(package.ats_keywords_to_highlight) or "N/A")
-            )
-
-            if package.resume_adjustments:
-                st.markdown("**Ajustes Sugeridos no Currículo**")
-                for adj in package.resume_adjustments:
-                    st.markdown(
-                        f"- **{adj.section}:** _{adj.original_focus}_ → **{adj.suggested_rewrite}** ({adj.reason})"
-                    )
-
-            st.markdown("**Carta de Apresentação (Cover Letter)**")
-            st.code(package.cover_letter, language=None)
-
-            st.markdown("**Mensagem para Recrutador no LinkedIn**")
-            st.code(package.linkedin_recruiter_message, language=None)
-
-            if md_resume_file.exists():
-                with st.expander("Prévia do Currículo Adaptado (Markdown)"):
-                    st.markdown(md_resume_file.read_text(encoding="utf-8"))
+    with col_prev:
+        cache_data = _load_json_safe(ctx.resume_cache_path)
+        if cache_data:
+            cached_profile = next(iter(cache_data.values()))
+            st.markdown(f"**Perfil lido do PDF:** `{cached_profile.get('full_name', 'Candidato')}`")
+            skills = cached_profile.get("skills", [])[:16]
+            st.markdown(render_skill_pills_html(skills, "neutral"), unsafe_allow_html=True)
         else:
-            st.info(
-                "Esta vaga ainda não possui pacote de candidatura (ficou abaixo do corte ou foi bloqueada)."
-            )
-            mock_on_demand = st.checkbox(
-                "Usar backend offline (--mock-llm)", value=False, key=f"mock_pack_{entry.job_id}"
-            )
-            if st.button("✨ Gerar Pacote de Candidatura e PDF Agora", key=f"gen_pack_{entry.job_id}"):
-                try:
-                    profile, _ = load_candidate_profile(
-                        resume_path=ctx.resolve_resume_path(),
-                        cache_path=ctx.resume_cache_path,
-                        env=ctx.env,
-                        use_llm=not mock_on_demand,
-                    )
-                    backend = resolve_backend(ctx, mock_llm=mock_on_demand)
-                    with st.spinner("Gerando pacote personalizado e PDF ATS..."):
-                        generate_application_package_for_job(
-                            ctx=ctx,
-                            job_id=entry.job_id,
-                            profile=profile,
-                            index_store=store,
-                            backend=backend,
-                        )
-                    st.success("Pacote e PDF gerados com sucesso!")
-                    st.rerun()
-                except Exception as exc:
-                    st.error(f"Erro ao gerar pacote: {exc}")
+            st.caption("O resumo estruturado do seu currículo aparecerá aqui após a primeira execução.")
 
-
-def _render_tab_ranking(ctx: AppContext, store: IndexStore) -> None:
-    st.subheader("Ranking & Análises")
-
-    all_entries = store.all_entries()
-    if not all_entries:
-        st.info(
-            "Nenhuma vaga indexada ainda. Comece enviando seu currículo em **⚙️ Perfil & Configurações** "
-            "e depois rode uma busca em **🚀 Executar Busca** (ou teste em **📝 Vaga Avulsa**)."
-        )
-        return
-
-    f1, f2, f3 = st.columns(3)
-    min_score = f1.slider("Score mínimo", 0, 100, 0)
-    search_query = f2.text_input("Buscar por cargo, empresa ou local", value="")
-    statuses = f3.multiselect("Status", options=STATUS_OPTIONS, default=[])
-
-    f4, f5, f6 = st.columns(3)
-    available_sources = sorted({e.source for e in all_entries})
-    sources = f4.multiselect("Fonte", options=available_sources, default=[])
-    work_modes = f5.multiselect("Modalidade", options=["remote", "hybrid", "onsite", "unknown"], default=[])
-    recs = f6.multiselect(
-        "Recomendação",
-        options=["strong_apply", "apply", "consider", "skip"],
-        default=[],
-    )
-
-    filtered = store.list_jobs(
-        min_score=float(min_score),
-        sources=sources or None,
-        work_modes=work_modes or None,
-        recommendations=recs or None,  # type: ignore[arg-type]
-        statuses=statuses or None,  # type: ignore[arg-type]
-        query=search_query or None,
-    )
-
-    if not filtered:
-        st.warning("Nenhuma vaga corresponde aos filtros selecionados.")
-        return
-
-    rows = [
-        {
-            "Score": _score_badge(e.final_score, bool(e.dealbreaker_flags)),
-            "Recomendação": RECOMMENDATION_LABELS.get(e.recommendation, e.recommendation),
-            "Cargo": e.title,
-            "Empresa": e.company,
-            "Modalidade": e.work_mode,
-            "Fonte": ", ".join(e.merged_sources or [e.source]),
-            "Status": e.status,
-            "PDF": "✅" if e.pdf_path else "—",
-            "Data": e.run_date,
-        }
-        for e in filtered
-    ]
-    st.dataframe(rows, use_container_width=True, hide_index=True)
-
-    options_map = {
-        f"[{e.final_score:.1f}] {e.title} @ {e.company} ({e.status}) — {e.job_id[:6]}": e
-        for e in filtered
-    }
-    selected_label = st.selectbox("Selecione uma vaga para inspecionar detalhes:", list(options_map.keys()))
     st.divider()
-    _render_job_details(ctx, store, options_map[selected_label])
+
+    # 2. Preferências & Busca em dois blocos limpos
+    col_pref, col_search = st.columns(2)
+
+    with col_pref:
+        st.markdown("**Preferências & Bloqueios**")
+        prefs = ctx.profile_config.preferences
+        scoring = ctx.profile_config.scoring
+        with st.form("profile_settings_form"):
+            target_roles_text = st.text_area(
+                "Cargos desejados (1 por linha)",
+                value="\n".join(prefs.target_roles),
+                height=95,
+            )
+            excluded_kw_text = st.text_area(
+                "Palavras bloqueadas / Dealbreakers (1 por linha)",
+                value="\n".join(prefs.excluded_keywords),
+                height=95,
+            )
+            allowed_modes = st.multiselect(
+                "Modalidades aceitas",
+                options=["remote", "hybrid", "onsite"],
+                format_func=lambda m: MODE_LABELS.get(m, m),
+                default=[m for m in prefs.allowed_work_modes if m in {"remote", "hybrid", "onsite"}],
+            )
+            min_score_apply = st.slider(
+                "Score mínimo (corte do funil)",
+                0,
+                100,
+                int(scoring.min_score_to_apply),
+            )
+            with st.expander("Ajustar pesos e salário mínimo"):
+                min_salary = st.number_input(
+                    "Salário mínimo mensal BRL (0 = sem filtro)",
+                    0.0,
+                    step=500.0,
+                    value=float(prefs.min_salary_monthly_brl or 0.0),
+                )
+                wc1, wc2 = st.columns(2)
+                w_tech = wc1.number_input("Stack", 0.0, 1.0, float(scoring.weights.technical_stack), 0.05)
+                w_sen = wc2.number_input("Senioridade", 0.0, 1.0, float(scoring.weights.seniority_experience), 0.05)
+                wc3, wc4 = st.columns(2)
+                w_dom = wc3.number_input("Domínio", 0.0, 1.0, float(scoring.weights.domain_responsibilities), 0.05)
+                w_lang = wc4.number_input("Idioma/Modo", 0.0, 1.0, float(scoring.weights.language_culture_mode), 0.05)
+                deal_policy = st.selectbox(
+                    "Política de Dealbreaker",
+                    options=["penalize_and_block", "skip_before_llm"],
+                    index=["penalize_and_block", "skip_before_llm"].index(scoring.dealbreaker_policy),
+                )
+                deal_penalty = st.slider("Penalidade (pontos)", 0, 100, int(scoring.dealbreaker_penalty))
+
+            if st.form_submit_button("Salvar Preferências", type="primary"):
+                new_profile = ProfileConfig.model_validate(
+                    {
+                        "resume_path": ctx.profile_config.resume_path,
+                        "preferences": {
+                            "target_roles": [x.strip() for x in target_roles_text.splitlines() if x.strip()],
+                            "allowed_work_modes": allowed_modes or ["remote", "hybrid"],
+                            "min_salary_monthly_brl": min_salary if min_salary > 0 else None,
+                            "languages": prefs.languages,
+                            "excluded_keywords": [x.strip() for x in excluded_kw_text.splitlines() if x.strip()],
+                        },
+                        "scoring": {
+                            "min_score_to_apply": float(min_score_apply),
+                            "weights": {
+                                "technical_stack": w_tech,
+                                "seniority_experience": w_sen,
+                                "domain_responsibilities": w_dom,
+                                "language_culture_mode": w_lang,
+                            },
+                            "dealbreaker_policy": deal_policy,
+                            "dealbreaker_penalty": float(deal_penalty),
+                        },
+                    }
+                )
+                _atomic_write_yaml(ctx.root_dir / "config" / "profile.yaml", new_profile.model_dump(mode="json"))
+                st.toast("Preferências salvas!")
+                st.rerun()
+
+    with col_search:
+        st.markdown("**Fontes & Palavras-chave da Busca**")
+        sc = ctx.search_config
+        li_q = sc.sources.apify_linkedin.queries[0] if sc.sources.apify_linkedin.queries else ApifyLinkedInQuery(keywords="AI Engineer OR Python")
+        ind_q = sc.sources.apify_indeed.queries[0] if sc.sources.apify_indeed.queries else ApifyIndeedQuery(keywords="Python AI Engineer")
+        adz_q = sc.sources.adzuna.queries[0] if sc.sources.adzuna.queries else AdzunaQuery(what="python ai engineer")
+
+        with st.form("search_settings_form"):
+            li_keywords = st.text_input("LinkedIn — Keywords", value=li_q.keywords)
+            lc1, lc2 = st.columns([2, 1])
+            li_location = lc1.text_input("LinkedIn — Localização", value=li_q.location)
+            li_remote = lc2.checkbox("Só Remoto", value=li_q.remote_only)
+
+            ind_keywords = st.text_input("Indeed — Keywords", value=ind_q.keywords)
+            ic1, ic2 = st.columns([1, 2])
+            ind_country = ic1.text_input("País", value=ind_q.country)
+            ind_location = ic2.text_input("Indeed — Localização", value=ind_q.location)
+
+            adz_what = st.text_input("Adzuna — Busca", value=adz_q.what)
+            ac1, ac2 = st.columns([1, 2])
+            adz_country = ac1.text_input("País Adzuna", value=sc.sources.adzuna.country)
+            adz_where = ac2.text_input("Adzuna — Onde (opcional)", value=adz_q.where)
+
+            with st.expander("Configurações avançadas dos Actors"):
+                default_limit = st.number_input("Limite padrão por fonte", 1, 100, int(sc.defaults.max_jobs_per_source))
+                posted_days = st.number_input("Últimos X dias", 1, 30, int(sc.defaults.posted_within_days))
+                li_actor = st.text_input("Actor ID LinkedIn", value=sc.sources.apify_linkedin.actor_id)
+                ind_actor = st.text_input("Actor ID Indeed", value=sc.sources.apify_indeed.actor_id)
+
+            if st.form_submit_button("Salvar Busca", type="primary"):
+                new_search = SearchConfig.model_validate(
+                    {
+                        "defaults": {
+                            "max_jobs_per_source": int(default_limit),
+                            "posted_within_days": int(posted_days),
+                        },
+                        "sources": {
+                            "apify_linkedin": {
+                                "enabled": sc.sources.apify_linkedin.enabled,
+                                "actor_id": li_actor.strip(),
+                                "timeout_secs": sc.sources.apify_linkedin.timeout_secs,
+                                "max_items": int(default_limit),
+                                "queries": [
+                                    {
+                                        "keywords": li_keywords.strip(),
+                                        "location": li_location.strip(),
+                                        "remote_only": li_remote,
+                                    }
+                                ],
+                            },
+                            "apify_indeed": {
+                                "enabled": sc.sources.apify_indeed.enabled,
+                                "actor_id": ind_actor.strip(),
+                                "timeout_secs": sc.sources.apify_indeed.timeout_secs,
+                                "max_items": int(default_limit),
+                                "queries": [
+                                    {
+                                        "keywords": ind_keywords.strip(),
+                                        "country": ind_country.strip(),
+                                        "location": ind_location.strip(),
+                                    }
+                                ],
+                            },
+                            "adzuna": {
+                                "enabled": sc.sources.adzuna.enabled,
+                                "country": adz_country.strip().lower(),
+                                "max_days_old": int(posted_days),
+                                "max_items": int(default_limit),
+                                "queries": [
+                                    {
+                                        "what": adz_what.strip(),
+                                        "where": adz_where.strip(),
+                                    }
+                                ],
+                            },
+                        },
+                    }
+                )
+                _atomic_write_yaml(ctx.root_dir / "config" / "search.yaml", new_search.model_dump(mode="json"))
+                st.toast("Configurações de busca salvas!")
+                st.rerun()
 
 
 def main() -> None:
     st.set_page_config(page_title="AI_Job_Hunter", page_icon="🎯", layout="wide")
+    st.markdown(CUSTOM_CSS, unsafe_allow_html=True)
+
     ctx = AppContext()
     store = IndexStore(ctx.index_path)
 
-    _render_sidebar(ctx, store)
+    _render_sidebar(ctx)
 
     tab_ranking, tab_run, tab_manual, tab_settings = st.tabs(
-        [
-            "📊 Ranking & Análises",
-            "🚀 Executar Busca",
-            "📝 Vaga Avulsa",
-            "⚙️ Perfil & Configurações",
-        ]
+        ["Vagas", "Buscar Vagas", "Vaga Avulsa", "Perfil & Configurações"]
     )
     with tab_ranking:
         _render_tab_ranking(ctx, store)

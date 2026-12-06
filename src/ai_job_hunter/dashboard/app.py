@@ -456,7 +456,8 @@ def _render_tab_ranking(ctx: AppContext, store: IndexStore) -> None:
         use_container_width=True,
         hide_index=True,
         on_select="rerun",
-        selection_mode="single-row",
+        selection_mode="single-cell",
+        key="jobs_ranking_table",
         height=min(390, 42 + len(filtered) * 35),
         column_config={
             "Score": st.column_config.ProgressColumn(
@@ -475,12 +476,23 @@ def _render_tab_ranking(ctx: AppContext, store: IndexStore) -> None:
         },
     )
 
+    selected_cells = selection.selection.cells if selection and selection.selection else []
     selected_rows = selection.selection.rows if selection and selection.selection else []
-    selected_idx = selected_rows[0] if selected_rows else 0
-    selected_idx = min(selected_idx, len(filtered) - 1)
+
+    if selected_cells:
+        row_idx = selected_cells[0][0]
+        if 0 <= row_idx < len(filtered):
+            st.session_state["selected_job_id"] = filtered[row_idx].job_id
+    elif selected_rows:
+        row_idx = selected_rows[0]
+        if 0 <= row_idx < len(filtered):
+            st.session_state["selected_job_id"] = filtered[row_idx].job_id
+
+    saved_id = st.session_state.get("selected_job_id")
+    selected_entry = next((e for e in filtered if e.job_id == saved_id), filtered[0])
 
     st.markdown("<div style='height:8px;'></div>", unsafe_allow_html=True)
-    _render_job_details(ctx, store, filtered[selected_idx])
+    _render_job_details(ctx, store, selected_entry)
 
 
 def _render_tab_run_search(ctx: AppContext) -> None:

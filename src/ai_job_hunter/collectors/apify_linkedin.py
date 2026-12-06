@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from datetime import timedelta
 from typing import Any
 from urllib.parse import urlencode
 
@@ -96,17 +97,28 @@ class ApifyLinkedInCollector(BaseCollector):
         wait=wait_exponential(multiplier=1, min=2, max=10),
         retry=retry_if_exception_type(Exception),
     )
-    def _run_actor(self, run_input: dict[str, Any]) -> list[dict[str, Any]]:
+    def _run_actor(self, run_input: dict[str, Any], max_items: int | None = None) -> list[dict[str, Any]]:
         from apify_client import ApifyClient
 
         client = ApifyClient(self.api_token)
-        run = client.actor(self.config.actor_id).call(
-            run_input=run_input,
-            timeout_secs=self.config.timeout_secs,
+        actor = client.actor(self.config.actor_id)
+        try:
+            run = actor.call(
+                run_input=run_input,
+                run_timeout=timedelta(seconds=self.config.timeout_secs),
+                max_items=max_items,
+            )
+        except TypeError:
+            run = actor.call(
+                run_input=run_input,
+                timeout_secs=self.config.timeout_secs,
+            )
+        dataset_id = getattr(run, "default_dataset_id", None) or (
+            run.get("defaultDatasetId") if isinstance(run, dict) else None
         )
-        if not run or not run.get("defaultDatasetId"):
+        if not dataset_id:
             return []
-        dataset_client = client.dataset(run["defaultDatasetId"])
+        dataset_client = client.dataset(dataset_id)
         return list(dataset_client.iterate_items())
 
     def collect(self, limit: int | None = None) -> list[RawJob]:
@@ -128,7 +140,7 @@ class ApifyLinkedInCollector(BaseCollector):
             "scrapeCompany": False,
         }
         try:
-            items = self._run_actor(run_input)
+            items = self._run_actor(run_input, max_items=max_items)
         except Exception as exc:
             raise CollectorError(f"Falha ao executar Apify LinkedIn ({self.config.actor_id}): {exc}") from exc
 

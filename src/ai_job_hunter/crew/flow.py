@@ -293,7 +293,11 @@ class JobHunterFlow(Flow[JobHunterFlowState]):
 
     def _emit_progress(self, message: str, current: int, total: int) -> None:
         if self.on_progress is not None:
-            self.on_progress(message, current, total)
+            try:
+                self.on_progress(message, current, total)
+            except Exception:
+                # Callback de UI nunca deve interromper o fluxo de coleta/análise
+                pass
 
     @start()
     def collect_step(self) -> CollectionReport:

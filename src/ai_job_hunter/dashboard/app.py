@@ -4,9 +4,12 @@ from __future__ import annotations
 
 import json
 import os
+import threading
+import traceback
 from pathlib import Path
 
 import streamlit as st
+from streamlit.runtime.scriptrunner import add_script_run_ctx, get_script_run_ctx
 import yaml
 
 from ai_job_hunter.collectors.manual import build_manual_job
@@ -412,12 +415,18 @@ def _render_tab_run_search(ctx: AppContext) -> None:
         progress_bar = st.progress(0.0)
         status_placeholder = st.empty()
         logs: list[str] = []
+        st_ctx = get_script_run_ctx()
 
         def _on_progress(message: str, current: int, total: int) -> None:
             logs.append(message)
-            status_placeholder.info(message)
-            ratio = (current / total) if total > 0 else 0.0
-            progress_bar.progress(min(1.0, max(0.0, ratio)))
+            try:
+                if st_ctx is not None:
+                    add_script_run_ctx(threading.current_thread(), st_ctx)
+                status_placeholder.info(message)
+                ratio = (current / total) if total > 0 else 0.0
+                progress_bar.progress(min(1.0, max(0.0, ratio)))
+            except Exception:
+                pass
 
         try:
             resume_override = Path(resume_override_text).resolve() if resume_override_text.strip() else None
@@ -434,6 +443,8 @@ def _render_tab_run_search(ctx: AppContext) -> None:
             )
         except Exception as exc:
             st.error(f"Falha ao executar pipeline: {exc}")
+            with st.expander("Detalhes técnicos do erro"):
+                st.code(traceback.format_exc())
             return
 
         st.success(

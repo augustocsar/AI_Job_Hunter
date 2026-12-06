@@ -1,11 +1,13 @@
-"""Dashboard local em Streamlit (Executar Busca, Vaga Avulsa, Ranking & Análises)."""
+"""Dashboard local em Streamlit (Ranking, Executar Busca, Vaga Avulsa, Perfil & Configurações)."""
 
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 
 import streamlit as st
+import yaml
 
 from ai_job_hunter.collectors.manual import build_manual_job
 from ai_job_hunter.config import AppContext
@@ -18,6 +20,13 @@ from ai_job_hunter.crew.flow import (
 from ai_job_hunter.models.application import ApplicationPackage
 from ai_job_hunter.models.evaluation import JobEvaluation, JobIndexEntry, JobStatus
 from ai_job_hunter.models.job import ParsedJob, WorkMode
+from ai_job_hunter.models.profile import (
+    AdzunaQuery,
+    ApifyIndeedQuery,
+    ApifyLinkedInQuery,
+    ProfileConfig,
+    SearchConfig,
+)
 from ai_job_hunter.profile.extractor import load_candidate_profile
 from ai_job_hunter.storage.index_store import IndexStore
 
@@ -28,6 +37,14 @@ RECOMMENDATION_LABELS = {
     "consider": "Avaliar",
     "skip": "Descartar",
 }
+
+
+def _atomic_write_yaml(path: Path, data: dict) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = path.with_suffix(f"{path.suffix}.tmp")
+    content = yaml.safe_dump(data, allow_unicode=True, sort_keys=False)
+    tmp_path.write_text(content, encoding="utf-8")
+    os.replace(tmp_path, path)
 
 
 def _score_badge(score: float, blocked: bool = False) -> str:
@@ -56,18 +73,20 @@ def _render_sidebar(ctx: AppContext, store: IndexStore) -> None:
     resume_path = ctx.resolve_resume_path()
     st.sidebar.subheader("Perfil & Currículo")
     if resume_path.exists():
-        st.sidebar.success(f"Currículo: `{resume_path.name}`")
+        st.sidebar.success(f"Currículo ativo: `{resume_path.name}`")
     else:
         st.sidebar.warning(
-            f"Currículo não encontrado em `{ctx.profile_config.resume_path}`. "
-            "Configure `config/profile.yaml` ou informe o caminho ao executar."
+            "Nenhum currículo enviado ainda. Envie seu PDF/DOCX/MD na aba **⚙️ Perfil & Configurações**."
         )
 
     all_entries = store.all_entries()
     min_cut = ctx.profile_config.scoring.min_score_to_apply
     col1, col2 = st.sidebar.columns(2)
     col1.metric("Indexadas", len(all_entries))
-    col2.metric("Recomendadas", sum(1 for e in all_entries if e.final_score >= min_cut and e.should_apply))
+    col2.metric(
+        "Recomendadas",
+        sum(1 for e in all_entries if e.final_score >= min_cut and e.should_apply),
+    )
     col3, col4 = st.sidebar.columns(2)
     col3.metric("Novas", sum(1 for e in all_entries if e.status == "nova"))
     col4.metric("Aplicadas", sum(1 for e in all_entries if e.status == "aplicada"))
@@ -87,6 +106,240 @@ def _render_sidebar(ctx: AppContext, store: IndexStore) -> None:
     )
 
 
+def _render_tab_settings(ctx: AppContext) -> None:
+    st.subheader("Perfil, Currículo & Parâmetros de Busca")
+    st.caption(
+        "Faça upload do seu currículo e ajuste suas preferências e queries diretamente aqui. "
+        "As alterações são salvas localmente em `data/`, `config/profile.yaml` e `config/search.yaml`."
+    )
+
+    # 1. Upload de currículo
+    st.markdown("### 1. Seu Currículo (PDF, DOCX, MD ou TXT)")
+    current_resume = ctx.resolve_resume_path()
+    if current_resume.exists():
+        st.success(f"Currículo atualmente configurado: `{ctx.profile_config.resume_path}`")
+    else:
+        st.info("Envie seu currículo abaixo para ativá-lo automaticamente no sistema.")
+
+    uploaded_cv = st.file_uploader(
+        "Enviar currículo",
+        type=["pdf", "docx", "md", "txt"],
+        help="O arquivo é salvo apenas localmente em data/ (ignorado no git).",
+    )
+    if uploaded_cv is not None:
+        if st.button("💾 Salvar Currículo Enviado", type="primary"):
+            ctx.data_dir.mkdir(parents=True, exist_ok=True)
+            safe_name = Path(uploaded_cv.name).name
+            dest_path = ctx.data_dir / safe_name
+            dest_path.write_bytes(uploaded_cv.getbuffer())
+
+            rel_path = f"data/{safe_name}"
+            updated_profile = ctx.profile_config.model_copy(update={"resume_path": rel_path})
+            profile_yaml_path = ctx.root_dir / "config" / "profile.yaml"
+            _atomic_write_yaml(profile_yaml_path, updated_profile.model_dump(mode="json"))
+            st.success(f"Currículo salvo em `{rel_path}` e vinculado em `config/profile.yaml`!")
+            st.rerun()
+
+    st.divider()
+
+    # 2. Preferências, Dealbreakers e Scoring
+    st.markdown("### 2. Preferências, Dealbreakers & Rubrica")
+    prefs = ctx.profile_config.preferences
+    scoring = ctx.profile_config.scoring
+
+    with st.form("profile_settings_form"):
+        pcol1, pcol2 = st.columns(2)
+        target_roles_text = pcol1.text_area(
+            "Cargos-alvo (um por linha)",
+            value="\n".join(prefs.target_roles),
+            height=110,
+        )
+        excluded_kw_text = pcol2.text_area(
+            "Palavras-chave excluídas / Dealbreakers (uma por linha)",
+            value="\n".join(prefs.excluded_keywords),
+            height=110,
+        )
+
+        pcol3, pcol4, pcol5 = st.columns(3)
+        allowed_modes = pcol3.multiselect(
+            "Modalidades permitidas",
+            options=["remote", "hybrid", "onsite"],
+            default=[m for m in prefs.allowed_work_modes if m in {"remote", "hybrid", "onsite"}],
+        )
+        min_salary = pcol4.number_input(
+            "Salário mínimo mensal BRL (0 = sem filtro)",
+            min_value=0.0,
+            step=500.0,
+            value=float(prefs.min_salary_monthly_brl or 0.0),
+        )
+        min_score_apply = pcol5.slider(
+            "Score mínimo para Application Assistant",
+            min_value=0,
+            max_value=100,
+            value=int(scoring.min_score_to_apply),
+        )
+
+        scol1, scol2, scol3, scol4 = st.columns(4)
+        w_tech = scol1.number_input("Peso Stack Técnica", 0.0, 1.0, float(scoring.weights.technical_stack), 0.05)
+        w_sen = scol2.number_input("Peso Senioridade", 0.0, 1.0, float(scoring.weights.seniority_experience), 0.05)
+        w_dom = scol3.number_input("Peso Domínio", 0.0, 1.0, float(scoring.weights.domain_responsibilities), 0.05)
+        w_lang = scol4.number_input("Peso Idioma/Modo", 0.0, 1.0, float(scoring.weights.language_culture_mode), 0.05)
+
+        dcol1, dcol2 = st.columns(2)
+        policy_options = ["penalize_and_block", "skip_before_llm"]
+        deal_policy = dcol1.selectbox(
+            "Política de Dealbreaker",
+            options=policy_options,
+            index=policy_options.index(scoring.dealbreaker_policy),
+        )
+        deal_penalty = dcol2.slider(
+            "Penalidade de Dealbreaker (pontos)",
+            min_value=0,
+            max_value=100,
+            value=int(scoring.dealbreaker_penalty),
+        )
+
+        save_profile = st.form_submit_button("💾 Salvar Preferências & Rubrica")
+
+    if save_profile:
+        try:
+            new_profile = ProfileConfig.model_validate(
+                {
+                    "resume_path": ctx.profile_config.resume_path,
+                    "preferences": {
+                        "target_roles": [x.strip() for x in target_roles_text.splitlines() if x.strip()],
+                        "allowed_work_modes": allowed_modes or ["remote", "hybrid"],
+                        "min_salary_monthly_brl": min_salary if min_salary > 0 else None,
+                        "languages": prefs.languages,
+                        "excluded_keywords": [x.strip() for x in excluded_kw_text.splitlines() if x.strip()],
+                    },
+                    "scoring": {
+                        "min_score_to_apply": float(min_score_apply),
+                        "weights": {
+                            "technical_stack": w_tech,
+                            "seniority_experience": w_sen,
+                            "domain_responsibilities": w_dom,
+                            "language_culture_mode": w_lang,
+                        },
+                        "dealbreaker_policy": deal_policy,
+                        "dealbreaker_penalty": float(deal_penalty),
+                    },
+                }
+            )
+            profile_yaml_path = ctx.root_dir / "config" / "profile.yaml"
+            _atomic_write_yaml(profile_yaml_path, new_profile.model_dump(mode="json"))
+            st.success("Preferências salvas em `config/profile.yaml`!")
+            st.rerun()
+        except Exception as exc:
+            st.error(f"Erro ao validar preferências: {exc}")
+
+    st.divider()
+
+    # 3. Parâmetros de Busca (Apify LinkedIn, Apify Indeed, Adzuna)
+    st.markdown("### 3. Parâmetros de Busca das Fontes (`config/search.yaml`)")
+    sc = ctx.search_config
+    li_q = sc.sources.apify_linkedin.queries[0] if sc.sources.apify_linkedin.queries else ApifyLinkedInQuery(keywords="Python AI Engineer")
+    ind_q = sc.sources.apify_indeed.queries[0] if sc.sources.apify_indeed.queries else ApifyIndeedQuery(keywords="Python AI Engineer")
+    adz_q = sc.sources.adzuna.queries[0] if sc.sources.adzuna.queries else AdzunaQuery(what="python ai engineer")
+
+    with st.form("search_settings_form"):
+        gcol1, gcol2 = st.columns(2)
+        default_limit = gcol1.number_input(
+            "Limite padrão de vagas por fonte",
+            min_value=1,
+            max_value=100,
+            value=int(sc.defaults.max_jobs_per_source),
+        )
+        posted_days = gcol2.number_input(
+            "Publicadas nos últimos (dias)",
+            min_value=1,
+            max_value=30,
+            value=int(sc.defaults.posted_within_days),
+        )
+
+        st.markdown("**Apify — LinkedIn Jobs (Actor público)**")
+        lcol1, lcol2, lcol3, lcol4 = st.columns([1, 2, 1.5, 1])
+        li_enabled = lcol1.checkbox("Ativo", value=sc.sources.apify_linkedin.enabled, key="cfg_li_en")
+        li_keywords = lcol2.text_input("Keywords LinkedIn", value=li_q.keywords)
+        li_location = lcol3.text_input("Localização LinkedIn", value=li_q.location)
+        li_remote = lcol4.checkbox("Só Remoto", value=li_q.remote_only)
+        li_actor = st.text_input("Actor ID LinkedIn", value=sc.sources.apify_linkedin.actor_id)
+
+        st.markdown("**Apify — Indeed (Actor público)**")
+        icol1, icol2, icol3, icol4 = st.columns([1, 2, 1, 1.5])
+        ind_enabled = icol1.checkbox("Ativo", value=sc.sources.apify_indeed.enabled, key="cfg_ind_en")
+        ind_keywords = icol2.text_input("Keywords Indeed", value=ind_q.keywords)
+        ind_country = icol3.text_input("País (ex.: BR, US)", value=ind_q.country)
+        ind_location = icol4.text_input("Localização Indeed", value=ind_q.location)
+        ind_actor = st.text_input("Actor ID Indeed", value=sc.sources.apify_indeed.actor_id)
+
+        st.markdown("**Adzuna — API Oficial**")
+        acol1, acol2, acol3, acol4 = st.columns([1, 2, 1, 1.5])
+        adz_enabled = acol1.checkbox("Ativo", value=sc.sources.adzuna.enabled, key="cfg_adz_en")
+        adz_what = acol2.text_input("Busca Adzuna (what)", value=adz_q.what)
+        adz_country = acol3.text_input("País Adzuna (br, us)", value=sc.sources.adzuna.country)
+        adz_where = acol4.text_input("Onde Adzuna (opcional)", value=adz_q.where)
+
+        save_search = st.form_submit_button("💾 Salvar Configuração de Busca")
+
+    if save_search:
+        try:
+            new_search = SearchConfig.model_validate(
+                {
+                    "defaults": {
+                        "max_jobs_per_source": int(default_limit),
+                        "posted_within_days": int(posted_days),
+                    },
+                    "sources": {
+                        "apify_linkedin": {
+                            "enabled": li_enabled,
+                            "actor_id": li_actor.strip(),
+                            "timeout_secs": sc.sources.apify_linkedin.timeout_secs,
+                            "max_items": int(default_limit),
+                            "queries": [
+                                {
+                                    "keywords": li_keywords.strip(),
+                                    "location": li_location.strip(),
+                                    "remote_only": li_remote,
+                                }
+                            ],
+                        },
+                        "apify_indeed": {
+                            "enabled": ind_enabled,
+                            "actor_id": ind_actor.strip(),
+                            "timeout_secs": sc.sources.apify_indeed.timeout_secs,
+                            "max_items": int(default_limit),
+                            "queries": [
+                                {
+                                    "keywords": ind_keywords.strip(),
+                                    "country": ind_country.strip(),
+                                    "location": ind_location.strip(),
+                                }
+                            ],
+                        },
+                        "adzuna": {
+                            "enabled": adz_enabled,
+                            "country": adz_country.strip().lower(),
+                            "max_days_old": int(posted_days),
+                            "max_items": int(default_limit),
+                            "queries": [
+                                {
+                                    "what": adz_what.strip(),
+                                    "where": adz_where.strip(),
+                                }
+                            ],
+                        },
+                    },
+                }
+            )
+            search_yaml_path = ctx.root_dir / "config" / "search.yaml"
+            _atomic_write_yaml(search_yaml_path, new_search.model_dump(mode="json"))
+            st.success("Configurações de busca salvas em `config/search.yaml`!")
+            st.rerun()
+        except Exception as exc:
+            st.error(f"Erro ao salvar configuração de busca: {exc}")
+
+
 def _render_tab_run_search(ctx: AppContext) -> None:
     st.subheader("Executar Busca Sob Demanda")
     st.caption(
@@ -94,15 +347,25 @@ def _render_tab_run_search(ctx: AppContext) -> None:
         "deduplicadas entre fontes e salvas incrementalmente."
     )
 
+    if not ctx.resolve_resume_path().exists():
+        st.warning(
+            "Antes de executar, envie seu currículo na aba **⚙️ Perfil & Configurações** "
+            "(ou informe o caminho abaixo)."
+        )
+
+    creds = ctx.env.credential_status()
     col_src1, col_src2, col_src3, col_src4 = st.columns(4)
     use_linkedin = col_src1.checkbox(
-        "Apify LinkedIn", value=ctx.search_config.sources.apify_linkedin.enabled
+        "Apify LinkedIn",
+        value=ctx.search_config.sources.apify_linkedin.enabled and creds["apify"],
     )
     use_indeed = col_src2.checkbox(
-        "Apify Indeed", value=ctx.search_config.sources.apify_indeed.enabled
+        "Apify Indeed",
+        value=ctx.search_config.sources.apify_indeed.enabled and creds["apify"],
     )
     use_adzuna = col_src3.checkbox(
-        "Adzuna API", value=ctx.search_config.sources.adzuna.enabled
+        "Adzuna API",
+        value=ctx.search_config.sources.adzuna.enabled and creds["adzuna"],
     )
     use_dry_run = col_src4.checkbox("Modo Dry-Run (mock)", value=False)
 
@@ -126,7 +389,7 @@ def _render_tab_run_search(ctx: AppContext) -> None:
         value=False,
     )
     resume_override_text = st.text_input(
-        "Caminho do currículo (opcional — deixe em branco para usar config/profile.yaml)",
+        "Caminho alternativo do currículo (opcional — deixe em branco para usar o currículo enviado)",
         value="",
     )
 
@@ -198,6 +461,9 @@ def _render_tab_manual_job(ctx: AppContext, store: IndexStore) -> None:
         "Cole uma oportunidade encontrada manualmente para rodar a pipeline completa "
         "(Parser -> Matcher -> Career Analyst -> Application Assistant + PDF)."
     )
+
+    if not ctx.resolve_resume_path().exists():
+        st.warning("Envie seu currículo primeiro na aba **⚙️ Perfil & Configurações**.")
 
     with st.form("manual_job_form"):
         col1, col2 = st.columns(2)
@@ -341,7 +607,10 @@ def _render_job_details(ctx: AppContext, store: IndexStore, entry: JobIndexEntry
     with sub_tab2:
         if parsed_job:
             st.markdown(f"**Resumo da vaga (PT-BR):** {parsed_job.summary_pt}")
-            st.markdown(f"**Senioridade:** `{parsed_job.seniority}` | **Salário:** `{parsed_job.salary_min} - {parsed_job.salary_max} {parsed_job.salary_currency or ''}`")
+            st.markdown(
+                f"**Senioridade:** `{parsed_job.seniority}` | "
+                f"**Salário:** `{parsed_job.salary_min} - {parsed_job.salary_max} {parsed_job.salary_currency or ''}`"
+            )
         rcol1, rcol2 = st.columns(2)
         with rcol1:
             st.markdown("**Skills Atendidas**")
@@ -433,7 +702,10 @@ def _render_tab_ranking(ctx: AppContext, store: IndexStore) -> None:
 
     all_entries = store.all_entries()
     if not all_entries:
-        st.info("Nenhuma vaga indexada ainda. Execute uma busca na aba 'Executar Busca' ou analise uma vaga avulsa.")
+        st.info(
+            "Nenhuma vaga indexada ainda. Comece enviando seu currículo em **⚙️ Perfil & Configurações** "
+            "e depois rode uma busca em **🚀 Executar Busca** (ou teste em **📝 Vaga Avulsa**)."
+        )
         return
 
     f1, f2, f3 = st.columns(3)
@@ -496,8 +768,13 @@ def main() -> None:
 
     _render_sidebar(ctx, store)
 
-    tab_ranking, tab_run, tab_manual = st.tabs(
-        ["📊 Ranking & Análises", "🚀 Executar Busca", "📝 Vaga Avulsa"]
+    tab_ranking, tab_run, tab_manual, tab_settings = st.tabs(
+        [
+            "📊 Ranking & Análises",
+            "🚀 Executar Busca",
+            "📝 Vaga Avulsa",
+            "⚙️ Perfil & Configurações",
+        ]
     )
     with tab_ranking:
         _render_tab_ranking(ctx, store)
@@ -505,6 +782,8 @@ def main() -> None:
         _render_tab_run_search(ctx)
     with tab_manual:
         _render_tab_manual_job(ctx, store)
+    with tab_settings:
+        _render_tab_settings(ctx)
 
 
 if __name__ == "__main__":

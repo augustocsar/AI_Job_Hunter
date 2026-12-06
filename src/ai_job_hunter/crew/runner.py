@@ -1,11 +1,11 @@
-"""Backends de execução dos agentes (CrewAI real com retry + Mock offline para testes)."""
+"""Backends de execução dos agentes (CrewAI real thread-safe com fallback 503 + Mock offline)."""
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from typing import Protocol, TypeVar
 
 from pydantic import BaseModel
-from tenacity import retry, retry_if_exception_type, stop_after_attempt, wait_exponential
 
 from ai_job_hunter.config import EnvSettings
 from ai_job_hunter.crew.agents import (
@@ -31,6 +31,14 @@ from ai_job_hunter.models.job import ParsedJob, RawJob
 from ai_job_hunter.models.profile import CandidateProfile, PreferencesConfig
 
 TModel = TypeVar("TModel", bound=BaseModel)
+
+
+def _is_transient_overload_error(exc: Exception) -> bool:
+    msg = str(exc).lower()
+    return any(
+        token in msg
+        for token in ("503", "unavailable", "high demand", "overloaded", "resource_exhausted", "429")
+    )
 
 
 class AgentBackend(Protocol):
@@ -65,21 +73,11 @@ class AgentBackend(Protocol):
 
 
 class CrewAIAgentBackend:
-    """Executa cada agente CrewAI isoladamente com output_pydantic e retry exponencial."""
+    """Executa cada agente CrewAI de forma thread-safe com fallback imediato de 503 para LLM_FAST."""
 
     def __init__(self, env: EnvSettings) -> None:
         self.env = env
-        self._parser_agent = build_job_parser_agent(env)
-        self._matcher_agent = build_profile_matcher_agent(env)
-        self._analyst_agent = build_career_analyst_agent(env)
-        self._assistant_agent = build_application_assistant_agent(env)
 
-    @retry(
-        reraise=True,
-        stop=stop_after_attempt(3),
-        wait=wait_exponential(multiplier=1, min=2, max=12),
-        retry=retry_if_exception_type(Exception),
-    )
     def _kickoff(self, agent: object, task: object, model_cls: type[TModel]) -> TModel:
         from crewai import Crew, Process
 
@@ -94,9 +92,28 @@ class CrewAIAgentBackend:
             return result.pydantic
         return model_cls.model_validate_json(result.raw)
 
+    def _run_with_smart_fallback(
+        self,
+        build_agent: Callable[[bool], object],
+        build_task: Callable[[object], object],
+        model_cls: type[TModel],
+    ) -> TModel:
+        """Tenta com LLM_SMART; em caso de 503/sobrecarga cai imediatamente para LLM_FAST."""
+        try:
+            agent = build_agent(False)
+            task = build_task(agent)
+            return self._kickoff(agent, task, model_cls)
+        except Exception as exc:
+            if self.env.llm_smart != self.env.llm_fast and _is_transient_overload_error(exc):
+                fast_agent = build_agent(True)
+                fast_task = build_task(fast_agent)
+                return self._kickoff(fast_agent, fast_task, model_cls)
+            raise
+
     def parse_job(self, raw_job: RawJob) -> ParsedJob:
-        task = build_job_parser_task(self._parser_agent, raw_job)
-        return self._kickoff(self._parser_agent, task, ParsedJob)
+        agent = build_job_parser_agent(self.env)
+        task = build_job_parser_task(agent, raw_job)
+        return self._kickoff(agent, task, ParsedJob)
 
     def match_profile(
         self,
@@ -105,10 +122,9 @@ class CrewAIAgentBackend:
         profile: CandidateProfile,
         preferences: PreferencesConfig,
     ) -> MatchDimensionScores:
-        task = build_profile_matcher_task(
-            self._matcher_agent, raw_job, parsed_job, profile, preferences
-        )
-        return self._kickoff(self._matcher_agent, task, MatchDimensionScores)
+        agent = build_profile_matcher_agent(self.env)
+        task = build_profile_matcher_task(agent, raw_job, parsed_job, profile, preferences)
+        return self._kickoff(agent, task, MatchDimensionScores)
 
     def analyze_career(
         self,
@@ -117,10 +133,13 @@ class CrewAIAgentBackend:
         profile: CandidateProfile,
         match_result: MatchResult,
     ) -> CareerAnalysis:
-        task = build_career_analyst_task(
-            self._analyst_agent, raw_job, parsed_job, profile, match_result
+        return self._run_with_smart_fallback(
+            build_agent=lambda fast: build_career_analyst_agent(self.env, use_fast_llm=fast),
+            build_task=lambda ag: build_career_analyst_task(
+                ag, raw_job, parsed_job, profile, match_result  # type: ignore[arg-type]
+            ),
+            model_cls=CareerAnalysis,
         )
-        return self._kickoff(self._analyst_agent, task, CareerAnalysis)
 
     def build_application_package(
         self,
@@ -130,15 +149,18 @@ class CrewAIAgentBackend:
         match_result: MatchResult,
         career_analysis: CareerAnalysis,
     ) -> ApplicationPackage:
-        task = build_application_assistant_task(
-            self._assistant_agent,
-            raw_job,
-            parsed_job,
-            profile,
-            match_result,
-            career_analysis,
+        return self._run_with_smart_fallback(
+            build_agent=lambda fast: build_application_assistant_agent(self.env, use_fast_llm=fast),
+            build_task=lambda ag: build_application_assistant_task(
+                ag,  # type: ignore[arg-type]
+                raw_job,
+                parsed_job,
+                profile,
+                match_result,
+                career_analysis,
+            ),
+            model_cls=ApplicationPackage,
         )
-        return self._kickoff(self._assistant_agent, task, ApplicationPackage)
 
 
 class MockAgentBackend:

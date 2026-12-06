@@ -134,6 +134,47 @@ def build_skipped_dealbreaker_result(
     return match_result, career_analysis
 
 
+def build_fast_discard_career_analysis(
+    raw_job: RawJob,
+    match_result: MatchResult,
+    min_score: float,
+) -> CareerAnalysis:
+    """Gera parecer objetivo em PT-BR sem gastar LLM quando a vaga não passa no corte do Matcher."""
+    dims = match_result.dimensions
+    gaps: list[str] = list(match_result.dealbreaker_flags)
+    if dims.missing_required_skills:
+        gaps.append(
+            "Requisitos obrigatórios faltantes: " + ", ".join(dims.missing_required_skills[:8])
+        )
+    if not gaps:
+        gaps.append(
+            f"Aderência geral ({match_result.final_score:.1f}/100) abaixo do corte configurado ({min_score:.0f})."
+        )
+
+    strengths: list[str] = []
+    if dims.matched_skills:
+        strengths.append("Skills compatíveis: " + ", ".join(dims.matched_skills[:8]))
+
+    recommendation = "consider" if (not match_result.blocked_by_dealbreaker and match_result.final_score >= max(0.0, min_score - 12.0)) else "skip"
+    return CareerAnalysis(
+        recommendation=recommendation,  # type: ignore[arg-type]
+        should_apply=False,
+        executive_summary=(
+            f"Descarte rápido após o Matcher: {raw_job.title} @ {raw_job.company} obteve "
+            f"{match_result.final_score:.1f}/100 (corte mínimo: {min_score:.0f})."
+        ),
+        strengths=strengths,
+        gaps_and_risks=gaps,
+        mitigation_tips=[
+            "Se ainda quiser avaliar esta vaga em profundidade, use o botão 'Gerar Pacote e PDF Agora' no Dashboard."
+        ],
+        verdict_rationale=(
+            "Vaga descartada automaticamente após o Profile Matcher para economizar tempo e tokens "
+            "por não atingir a aderência mínima configurada."
+        ),
+    )
+
+
 def should_trigger_application_assistant(
     match_result: MatchResult,
     career_analysis: CareerAnalysis,

@@ -34,3 +34,8 @@ Este arquivo registra decisões de design e restrições fechadas com o usuário
   - Usar `encoding="utf-8"` explícito em todas as operações de leitura/escrita de arquivo para evitar problemas de codepage (`cp1252`) no Windows.
 - **Actors públicos do Apify:** formatos de payload podem variar se o usuário trocar o `actor_id` no YAML — os mapeadores devem aceitar aliases comuns de campos com fallback seguro.
 - **Salvamento incremental:** nunca esperar o fim de todo o lote para persistir resultados; salvar cada vaga + atualizar `jobs_index.json` atomicamente ao término de cada iteração.
+- **Funil rápido (Fast-Fail) & Velocidade (2026-12-06):**
+  - Priorização de IPv4 (`net.py`) para evitar timeouts de ~3 min por requisição em redes Windows com IPv6 quebrado.
+  - `Job Parser` e `Profile Matcher` rodam em `LLM_FAST` (`gemini-3.5-flash-lite`) em paralelo (`max_workers=3`).
+  - **Descarte imediato pós-Matcher:** vagas abaixo do `min_score_to_apply` ou bloqueadas por *dealbreaker* são descartadas sem chamar `Career Analyst` nem `Application Assistant` (mas ficam registradas no índice com opção de gerar pacote sob demanda no UI).
+  - Fallback automático de `LLM_SMART` -> `LLM_FAST` em caso de `503 UNAVAILABLE` / sobrecarga na API do Gemini.

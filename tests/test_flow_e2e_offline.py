@@ -90,3 +90,54 @@ def test_full_flow_dry_run_offline_dedup_dealbreaker_and_pdf(tmp_path: Path) -> 
     )
     assert generated_pdf.exists()
     assert store.get(onsite_entries[0].job_id).has_application_pack is True  # type: ignore[union-attr]
+
+
+def test_fast_fail_skips_career_analyst_and_assistant_for_low_score_jobs(tmp_path: Path) -> None:
+    from ai_job_hunter.collectors.normalizer import build_raw_job
+    from ai_job_hunter.crew.flow import process_single_job
+    from ai_job_hunter.crew.runner import MockAgentBackend
+    from ai_job_hunter.models.profile import CandidateProfile
+
+    class CountingMockBackend(MockAgentBackend):
+        def __init__(self) -> None:
+            self.analyst_calls = 0
+            self.assistant_calls = 0
+
+        def analyze_career(self, raw_job, parsed_job, profile, match_result):  # type: ignore[no-untyped-def]
+            self.analyst_calls += 1
+            return super().analyze_career(raw_job, parsed_job, profile, match_result)
+
+        def build_application_package(self, raw_job, parsed_job, profile, match_result, career_analysis):  # type: ignore[no-untyped-def]
+            self.assistant_calls += 1
+            return super().build_application_package(raw_job, parsed_job, profile, match_result, career_analysis)
+
+    repo_root = Path(__file__).resolve().parents[1]
+    ctx = AppContext(root_dir=repo_root, fallback_to_example=True)
+    ctx.data_dir = tmp_path / "data"
+    ctx.outputs_dir = tmp_path / "outputs"
+    ctx.index_path = ctx.data_dir / "jobs_index.json"
+
+    backend = CountingMockBackend()
+    profile = CandidateProfile(full_name="Test User", skills=["Python", "FastAPI"])
+    store = IndexStore(ctx.index_path)
+
+    low_fit_job = build_raw_job(
+        source="apify_indeed",
+        title="Desenvolvedor Java Legado Presencial Obrigatório",
+        company="Banco Antigo",
+        work_mode="onsite",
+        description="Java 8, Spring Boot, Oracle PL/SQL, presencial obrigatório.",
+    )
+    outcome = process_single_job(
+        ctx=ctx,
+        raw_job=low_fit_job,
+        profile=profile,
+        index_store=store,
+        backend=backend,
+    )
+
+    assert outcome.evaluation.match_result.final_score < 70.0
+    assert backend.analyst_calls == 0
+    assert backend.assistant_calls == 0
+    assert outcome.application_package is None
+

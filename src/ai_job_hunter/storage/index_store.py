@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import threading
 from pathlib import Path
 from typing import Any
 
@@ -25,28 +26,31 @@ class IndexStore:
 
     def __init__(self, index_path: Path) -> None:
         self.index_path = index_path
+        self._lock = threading.RLock()
         self._entries: dict[str, JobIndexEntry] = {}
         self.load()
 
     def load(self) -> None:
         """Carrega registros do arquivo JSON, se existir."""
-        self._entries = {}
-        if not self.index_path.exists():
-            return
-        raw = json.loads(self.index_path.read_text(encoding="utf-8"))
-        items = raw.get("jobs", []) if isinstance(raw, dict) else raw
-        for item in items:
-            entry = JobIndexEntry.model_validate(item)
-            self._entries[entry.job_id] = entry
+        with self._lock:
+            self._entries = {}
+            if not self.index_path.exists():
+                return
+            raw = json.loads(self.index_path.read_text(encoding="utf-8"))
+            items = raw.get("jobs", []) if isinstance(raw, dict) else raw
+            for item in items:
+                entry = JobIndexEntry.model_validate(item)
+                self._entries[entry.job_id] = entry
 
     def save(self) -> None:
         """Persiste todos os registros de forma atômica."""
-        payload = {
-            "version": 1,
-            "updated_at": utc_now_iso(),
-            "jobs": [entry.model_dump(mode="json") for entry in self._entries.values()],
-        }
-        atomic_write_json(self.index_path, payload)
+        with self._lock:
+            payload = {
+                "version": 1,
+                "updated_at": utc_now_iso(),
+                "jobs": [entry.model_dump(mode="json") for entry in self._entries.values()],
+            }
+            atomic_write_json(self.index_path, payload)
 
     def get(self, job_id: str) -> JobIndexEntry | None:
         """Busca uma vaga pelo job_id."""
@@ -78,20 +82,21 @@ class IndexStore:
 
     def upsert(self, entry: JobIndexEntry) -> JobIndexEntry:
         """Insere ou atualiza uma vaga preservando status/created_at anteriores e grava em disco."""
-        existing = self._entries.get(entry.job_id)
-        if existing is not None:
-            entry = entry.model_copy(
-                update={
-                    "created_at": existing.created_at,
-                    "status": existing.status,
-                    "updated_at": utc_now_iso(),
-                }
-            )
-        else:
-            entry = entry.model_copy(update={"updated_at": utc_now_iso()})
-        self._entries[entry.job_id] = entry
-        self.save()
-        return entry
+        with self._lock:
+            existing = self._entries.get(entry.job_id)
+            if existing is not None:
+                entry = entry.model_copy(
+                    update={
+                        "created_at": existing.created_at,
+                        "status": existing.status,
+                        "updated_at": utc_now_iso(),
+                    }
+                )
+            else:
+                entry = entry.model_copy(update={"updated_at": utc_now_iso()})
+            self._entries[entry.job_id] = entry
+            self.save()
+            return entry
 
     def update_status(self, job_id: str, status: JobStatus) -> JobIndexEntry:
         """Atualiza o status de candidatura de uma vaga existente."""

@@ -28,7 +28,7 @@ def build_job_parser_agent(env: EnvSettings) -> Agent:
 
 
 def build_profile_matcher_agent(env: EnvSettings) -> Agent:
-    """Agent 3 — Profile Matcher (LLM_SMART)."""
+    """Agent 3 — Profile Matcher (LLM_FAST para triagem rápida e descarte imediato)."""
     return Agent(
         role="Avaliador Técnico de Aderência Candidato-Vaga",
         goal=(
@@ -40,14 +40,15 @@ def build_profile_matcher_agent(env: EnvSettings) -> Agent:
             "evidências. Você pontua cada dimensão isoladamente sem tentar calcular médias finais "
             "(isso é feito em código) e identifica exatamente quais requisitos são atendidos ou faltantes."
         ),
-        llm=get_smart_llm(env, temperature=0.2),
+        llm=get_fast_llm(env, temperature=0.15),
         verbose=False,
         allow_delegation=False,
     )
 
 
-def build_career_analyst_agent(env: EnvSettings) -> Agent:
-    """Agent 4 — Career Analyst (LLM_SMART, saída obrigatória em PT-BR)."""
+def build_career_analyst_agent(env: EnvSettings, use_fast_llm: bool = False) -> Agent:
+    """Agent 4 — Career Analyst (LLM_SMART com fallback para LLM_FAST, saída em PT-BR)."""
+    llm = get_fast_llm(env, temperature=0.25) if use_fast_llm else get_smart_llm(env, temperature=0.25)
     return Agent(
         role="Consultor Estratégico de Carreira",
         goal=(
@@ -60,14 +61,15 @@ def build_career_analyst_agent(env: EnvSettings) -> Agent:
             "candidaturas fracas para agradar o usuário; prioriza o retorno sobre o tempo investido "
             "e sempre responde integralmente em Português do Brasil (PT-BR)."
         ),
-        llm=get_smart_llm(env, temperature=0.25),
+        llm=llm,
         verbose=False,
         allow_delegation=False,
     )
 
 
-def build_application_assistant_agent(env: EnvSettings) -> Agent:
-    """Agent 5 — Application Assistant (LLM_SMART, no idioma da vaga, anti-alucinação)."""
+def build_application_assistant_agent(env: EnvSettings, use_fast_llm: bool = False) -> Agent:
+    """Agent 5 — Application Assistant (LLM_SMART com fallback para LLM_FAST, no idioma da vaga)."""
+    llm = get_fast_llm(env, temperature=0.35) if use_fast_llm else get_smart_llm(env, temperature=0.35)
     return Agent(
         role="Especialista em Otimização ATS e Redação de Candidaturas",
         goal=(
@@ -80,7 +82,7 @@ def build_application_assistant_agent(env: EnvSettings) -> Agent:
             "formações, certificações ou tecnologias que não existam no currículo original do candidato. "
             "Você apenas reordena, destaca evidências reais e adapta a terminologia para aderência ATS."
         ),
-        llm=get_smart_llm(env, temperature=0.35),
+        llm=llm,
         verbose=False,
         allow_delegation=False,
     )

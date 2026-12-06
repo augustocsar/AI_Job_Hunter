@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import json
 import re
+import threading
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -34,6 +36,7 @@ from ai_job_hunter.rendering.markdown_writer import (
 )
 from ai_job_hunter.rendering.pdf_generator import generate_ats_resume_pdf
 from ai_job_hunter.scoring.engine import (
+    build_fast_discard_career_analysis,
     build_skipped_dealbreaker_result,
     compute_match_result,
     evaluate_dealbreakers,
@@ -138,19 +141,44 @@ def process_single_job(
         scoring_cfg = scoring_cfg.model_copy(update={"min_score_to_apply": min_score_override})
     profile_cfg = ctx.profile_config.model_copy(update={"scoring": scoring_cfg})
 
-    parsed_job = backend.parse_job(raw_job)
-    pre_flags = evaluate_dealbreakers(raw_job, parsed_job, profile_cfg.preferences)
-
-    if pre_flags and scoring_cfg.dealbreaker_policy == "skip_before_llm":
-        match_result, career_analysis = build_skipped_dealbreaker_result(pre_flags, scoring_cfg)
+    # Pré-filtro determinístico instantâneo (0 tokens) antes mesmo do Parser
+    raw_only_flags = evaluate_dealbreakers(
+        raw_job,
+        ParsedJob(work_mode=raw_job.work_mode),
+        profile_cfg.preferences,
+    )
+    if raw_only_flags and scoring_cfg.dealbreaker_policy == "skip_before_llm" and not force_pack:
+        parsed_job = ParsedJob(
+            detected_language="unknown",
+            work_mode=raw_job.work_mode,
+            summary_pt=f"Descartada instantaneamente antes da IA por dealbreaker: {raw_only_flags[0]}",
+        )
+        match_result, career_analysis = build_skipped_dealbreaker_result(raw_only_flags, scoring_cfg)
     else:
-        dimensions = backend.match_profile(raw_job, parsed_job, profile, profile_cfg.preferences)
-        match_result = compute_match_result(raw_job, parsed_job, dimensions, profile_cfg)
-        career_analysis = backend.analyze_career(raw_job, parsed_job, profile, match_result)
-        if match_result.blocked_by_dealbreaker:
-            career_analysis = career_analysis.model_copy(
-                update={"should_apply": False, "recommendation": "skip"}
-            )
+        parsed_job = backend.parse_job(raw_job)
+        pre_flags = evaluate_dealbreakers(raw_job, parsed_job, profile_cfg.preferences)
+
+        if pre_flags and scoring_cfg.dealbreaker_policy == "skip_before_llm" and not force_pack:
+            match_result, career_analysis = build_skipped_dealbreaker_result(pre_flags, scoring_cfg)
+        else:
+            dimensions = backend.match_profile(raw_job, parsed_job, profile, profile_cfg.preferences)
+            match_result = compute_match_result(raw_job, parsed_job, dimensions, profile_cfg)
+
+            # Funil Fast-Fail: se não atingiu o corte mínimo ou tem dealbreaker, descarta na hora
+            # sem gastar Career Analyst nem Application Assistant!
+            if (
+                match_result.blocked_by_dealbreaker
+                or match_result.final_score < scoring_cfg.min_score_to_apply
+            ) and not force_pack:
+                career_analysis = build_fast_discard_career_analysis(
+                    raw_job, match_result, scoring_cfg.min_score_to_apply
+                )
+            else:
+                career_analysis = backend.analyze_career(raw_job, parsed_job, profile, match_result)
+                if match_result.blocked_by_dealbreaker:
+                    career_analysis = career_analysis.model_copy(
+                        update={"should_apply": False, "recommendation": "skip"}
+                    )
 
     evaluation = JobEvaluation(
         job_id=raw_job.job_id,
@@ -328,12 +356,19 @@ class JobHunterFlow(Flow[JobHunterFlowState]):
     @listen(filter_seen_step)
     def process_jobs_step(self) -> int:
         total = len(self.state.unseen_jobs)
-        for idx, raw_job in enumerate(self.state.unseen_jobs, start=1):
-            self._emit_progress(
-                f"Processando {idx}/{total}: {raw_job.title} @ {raw_job.company}",
-                idx,
-                total,
-            )
+        if total == 0:
+            return 0
+
+        max_workers = min(3, total)
+        completed = 0
+        state_lock = threading.Lock()
+        self._emit_progress(
+            f"Analisando {total} vaga(s) em paralelo ({max_workers}x) com descarte rápido...",
+            0,
+            total,
+        )
+
+        def _worker(raw_job: RawJob) -> tuple[RawJob, ProcessedJobOutcome | None, str | None]:
             try:
                 outcome = process_single_job(
                     ctx=self.ctx,
@@ -344,9 +379,35 @@ class JobHunterFlow(Flow[JobHunterFlowState]):
                     run_date=self.state.run_date,
                     min_score_override=self.min_score_override,
                 )
-                self.state.processed_entries.append(outcome.index_entry)
+                return raw_job, outcome, None
             except Exception as exc:
-                self.state.job_errors[f"{raw_job.company} — {raw_job.title}"] = str(exc)
+                return raw_job, None, str(exc)
+
+        with ThreadPoolExecutor(max_workers=max_workers) as executor:
+            futures = [executor.submit(_worker, job) for job in self.state.unseen_jobs]
+            for future in as_completed(futures):
+                raw_job, outcome, err = future.result()
+                with state_lock:
+                    completed += 1
+                    if outcome is not None:
+                        self.state.processed_entries.append(outcome.index_entry)
+                        status_tag = (
+                            f"✅ {outcome.index_entry.final_score:.0f}/100"
+                            if outcome.index_entry.has_application_pack
+                            else f"⚡ descartada ({outcome.index_entry.final_score:.0f}/100)"
+                        )
+                        self._emit_progress(
+                            f"[{completed}/{total}] {raw_job.title} @ {raw_job.company} -> {status_tag}",
+                            completed,
+                            total,
+                        )
+                    else:
+                        self.state.job_errors[f"{raw_job.company} — {raw_job.title}"] = err or "Erro desconhecido"
+                        self._emit_progress(
+                            f"[{completed}/{total}] Erro em {raw_job.title} @ {raw_job.company}",
+                            completed,
+                            total,
+                        )
         return len(self.state.processed_entries)
 
     @listen(process_jobs_step)

@@ -31,8 +31,8 @@ class EnvSettings(BaseSettings):
         extra="ignore",
     )
 
-    llm_fast: str = Field(default="gemini/gemini-2.5-flash", alias="LLM_FAST")
-    llm_smart: str = Field(default="gemini/gemini-2.5-pro", alias="LLM_SMART")
+    llm_fast: str = Field(default="gemini/gemini-3.5-flash-lite", alias="LLM_FAST")
+    llm_smart: str = Field(default="gemini/gemini-3.5-flash", alias="LLM_SMART")
     gemini_api_key: str | None = Field(default=None, alias="GEMINI_API_KEY")
     openai_api_key: str | None = Field(default=None, alias="OPENAI_API_KEY")
     apify_api_token: str | None = Field(default=None, alias="APIFY_API_TOKEN")
@@ -71,7 +71,7 @@ class AppContext:
         self.root_dir = get_project_root(root_dir)
         env_path = self.root_dir / ".env"
         if env_path.exists():
-            load_dotenv(env_path, override=False)
+            load_dotenv(env_path, override=True)
 
         self.env = EnvSettings()
         self.data_dir = self.root_dir / "data"

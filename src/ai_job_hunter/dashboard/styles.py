@@ -297,30 +297,30 @@ def render_kpi_cards_html(
     applied: int,
     min_cut: float,
 ) -> str:
-    return f"""
-    <div class="kpi-grid">
-      <div class="kpi-card">
-        <div class="kpi-label">Vagas Analisadas</div>
-        <div class="kpi-value">{total}</div>
-        <div class="kpi-sub">Total deduplicado no índice</div>
-      </div>
-      <div class="kpi-card">
-        <div class="kpi-label">Compatíveis (&ge; {min_cut:.0f})</div>
-        <div class="kpi-value" style="color:#818CF8;">{above_cut}</div>
-        <div class="kpi-sub">Passaram pelo funil rápido</div>
-      </div>
-      <div class="kpi-card">
-        <div class="kpi-label">PDFs Prontos</div>
-        <div class="kpi-value" style="color:#34D399;">{with_pdf}</div>
-        <div class="kpi-sub">Currículos ATS adaptados</div>
-      </div>
-      <div class="kpi-card">
-        <div class="kpi-label">Aplicadas</div>
-        <div class="kpi-value" style="color:#FBBF24;">{applied}</div>
-        <div class="kpi-sub">Em acompanhamento</div>
-      </div>
-    </div>
-    """
+    return (
+        '<div class="kpi-grid">'
+        '<div class="kpi-card">'
+        '<div class="kpi-label">Vagas Analisadas</div>'
+        f'<div class="kpi-value">{total}</div>'
+        '<div class="kpi-sub">Total deduplicado no índice</div>'
+        '</div>'
+        '<div class="kpi-card">'
+        f'<div class="kpi-label">Compatíveis (&ge; {min_cut:.0f})</div>'
+        f'<div class="kpi-value" style="color:#818CF8;">{above_cut}</div>'
+        '<div class="kpi-sub">Passaram pelo funil rápido</div>'
+        '</div>'
+        '<div class="kpi-card">'
+        '<div class="kpi-label">PDFs Prontos</div>'
+        f'<div class="kpi-value" style="color:#34D399;">{with_pdf}</div>'
+        '<div class="kpi-sub">Currículos ATS adaptados</div>'
+        '</div>'
+        '<div class="kpi-card">'
+        '<div class="kpi-label">Aplicadas</div>'
+        f'<div class="kpi-value" style="color:#FBBF24;">{applied}</div>'
+        '<div class="kpi-sub">Em acompanhamento</div>'
+        '</div>'
+        '</div>'
+    )
 
 
 def render_job_hero_html(
@@ -336,23 +336,33 @@ def render_job_hero_html(
     blocked: bool = False,
 ) -> str:
     fg, bg, border = _score_palette(score, blocked)
-    chips = [work_mode_label, source_label, f"Idioma: {language.upper()}"]
+    raw_chips: list[str] = []
     if location:
-        chips.insert(0, location)
+        raw_chips.append(location.strip())
+    raw_chips.extend([work_mode_label, source_label, f"Idioma: {language.upper()}"])
+
+    chips: list[str] = []
+    seen_lower: set[str] = set()
+    for chip in raw_chips:
+        key = chip.strip().lower()
+        if key and key not in seen_lower:
+            seen_lower.add(key)
+            chips.append(chip.strip())
+
     chips_html = "".join(f'<span class="meta-chip">{_esc(c)}</span>' for c in chips)
-    return f"""
-    <div class="job-hero">
-      <div style="flex:1; min-width:240px;">
-        <div class="job-hero-title">{_esc(title)}</div>
-        <div class="job-hero-company">{_esc(company)}</div>
-        <div class="meta-row">{chips_html}</div>
-      </div>
-      <div class="score-ring" style="color:{fg}; background:{bg}; border-color:{border};">
-        <div class="score-ring-val">{score:.1f}</div>
-        <div class="score-ring-lbl">{_esc(recommendation_label)}</div>
-      </div>
-    </div>
-    """
+    return (
+        '<div class="job-hero">'
+        '<div style="flex:1; min-width:240px;">'
+        f'<div class="job-hero-title">{_esc(title)}</div>'
+        f'<div class="job-hero-company">{_esc(company)}</div>'
+        f'<div class="meta-row">{chips_html}</div>'
+        '</div>'
+        f'<div class="score-ring" style="color:{fg}; background:{bg}; border-color:{border};">'
+        f'<div class="score-ring-val">{score:.1f}</div>'
+        f'<div class="score-ring-lbl">{_esc(recommendation_label)}</div>'
+        '</div>'
+        '</div>'
+    )
 
 
 def render_dimension_bars_html(dims: list[tuple[str, float]]) -> str:
@@ -361,17 +371,15 @@ def render_dimension_bars_html(dims: list[tuple[str, float]]) -> str:
         fg, _, _ = _score_palette(score, False)
         pct = max(0.0, min(100.0, score))
         items.append(
-            f"""
-            <div class="dim-item">
-              <div class="dim-top">
-                <span class="dim-name">{_esc(name)}</span>
-                <span class="dim-score" style="color:{fg};">{score:.0f}</span>
-              </div>
-              <div class="dim-track">
-                <div class="dim-fill" style="width:{pct:.0f}%; background:{fg};"></div>
-              </div>
-            </div>
-            """
+            '<div class="dim-item">'
+            '<div class="dim-top">'
+            f'<span class="dim-name">{_esc(name)}</span>'
+            f'<span class="dim-score" style="color:{fg};">{score:.0f}</span>'
+            '</div>'
+            '<div class="dim-track">'
+            f'<div class="dim-fill" style="width:{pct:.0f}%; background:{fg};"></div>'
+            '</div>'
+            '</div>'
         )
     return f'<div class="dim-grid">{"".join(items)}</div>'
 
